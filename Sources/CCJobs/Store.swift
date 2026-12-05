@@ -67,7 +67,14 @@ final class Store {
     activity = ProcessInfo.processInfo.beginActivity(
       options: [.userInitiatedAllowingIdleSystemSleep], reason: "ccjobs scheduler")
 
-    // The network is often not back right after wake; jobs started then fail for nothing.
+    // Stay paused through maintenance DarkWakes: they last a few seconds, post no didWake, and freeze any job
+    // started in them. Only a full wake resumes, after a delay since the network is often not back yet.
+    NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.holdUntil = .distantFuture
+      self?.notifier.debug("going to sleep; schedule paused")
+    }
     NSWorkspace.shared.notificationCenter.addObserver(
       forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
     ) { [weak self] _ in

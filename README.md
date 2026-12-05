@@ -1,5 +1,7 @@
 # cc-jobs
 
+Menu bar scheduler for Claude Code background jobs.
+
 A menu bar app that runs ccjobs: it owns the job registry and the schedule, starts each job script, and shows runs, logs and failures. What a job does stays in its script. The two sides meet only at [the contract](docs/contract.md).
 
 ## Try it

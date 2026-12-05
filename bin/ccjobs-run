@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Runs $CCJOBS_ROOT/jobs/<job>.sh and appends start/end records to history.jsonl for the app to read.
+set -uo pipefail
+
+job=$1
+root=${CCJOBS_ROOT:-$HOME/.ccjobs-proto}
+hist="$root/history.jsonl"
+id="$(date +%Y%m%dT%H%M%S)-$$"
+log="$root/logs/$job/$id.log"
+mkdir -p "$(dirname "$log")"
+
+now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
+
+printf '{"event":"start","id":"%s","job":"%s","at":%s,"log":"%s"}\n' "$id" "$job" "$(now)" "$log" >>"$hist"
+"$root/jobs/$job.sh" >"$log" 2>&1
+code=$?
+printf '{"event":"end","id":"%s","job":"%s","at":%s,"exit":%d}\n' "$id" "$job" "$(now)" "$code" >>"$hist"
+exit "$code"

@@ -1,14 +1,26 @@
 import AppKit
 import SwiftUI
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   let store = Store()
   let ui = UIState()
   private var window: NSWindow?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
+    // A regular app in Info.plist (so launchers list it) that hides from the Dock until its window opens.
+    NSApp.setActivationPolicy(.accessory)
+    let args = CommandLine.arguments
+    if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+      return snapshot(to: URL(fileURLWithPath: args[i + 1]), dark: args.contains("--dark"))
+    }
     store.onOpen = { [weak self] job, run in self?.show(job: job, run: run) }
     store.start()
+  }
+
+  // Opening the app again from a launcher or Finder while it runs shows the window.
+  func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+    show()
+    return false
   }
 
   func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -16,22 +28,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     return .terminateLater
   }
 
+  func windowWillClose(_ notification: Notification) {
+    NSApp.setActivationPolicy(.accessory)
+  }
+
   // Managed through AppKit rather than a SwiftUI Window scene so notification clicks can open it.
   func show(job: String? = nil, run: Run.ID? = nil) {
     if let job { ui.selectedJob = job }
     if let run { ui.selectedRun = run }
+    if ui.selectedJob == nil { ui.selectedJob = store.jobs.first?.name }
     if window == nil {
-      let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1100, height: 640),
-                       styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+      let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 720),
+                       styleMask: [.titled, .closable, .resizable, .miniaturizable, .fullSizeContentView],
+                       backing: .buffered, defer: false)
       w.title = "ccjobs"
+      w.titlebarAppearsTransparent = true
+      w.titleVisibility = .hidden
       w.isReleasedWhenClosed = false
+      w.delegate = self
       w.contentView = NSHostingView(rootView: MainView(store: store, ui: ui))
       w.center()
       w.setFrameAutosaveName("main")
       window = w
     }
+    NSApp.setActivationPolicy(.regular)
     NSApp.activate(ignoringOtherApps: true)
     window?.makeKeyAndOrderFront(nil)
+  }
+
+  // Renders the window and the editor to PNGs without scheduling anything, then quits. For checking the design.
+  private func snapshot(to dir: URL, dark: Bool) {
+    if dark { NSApp.appearance = NSAppearance(named: .darkAqua) }
+    store.startReadOnly()
+    ui.selectedJob = store.jobs.first { store.latest($0.name)?.status == .failed }?.name ?? store.jobs.first?.name
+    ui.selectedRun = ui.selectedJob.flatMap { store.latest($0)?.id }
+    show()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let suffix = dark ? "-dark" : ""
+    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+      self.write(view: self.window?.contentView, to: dir.appending(path: "main\(suffix).png"))
+      let menu = NSHostingView(rootView: MenuContent(store: self.store) { _, _ in })
+      menu.frame = NSRect(origin: .zero, size: menu.fittingSize)
+      self.write(view: menu, to: dir.appending(path: "menu\(suffix).png"))
+      self.ui.editor = EditorState(spec: self.store.jobs.first)
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+        self.write(view: self.window?.attachedSheet?.contentView, to: dir.appending(path: "editor\(suffix).png"))
+        exit(0)
+      }
+    }
+  }
+
+  private func write(view: NSView?, to url: URL) {
+    guard let view, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
+    view.cacheDisplay(in: view.bounds, to: rep)
+    try? rep.representation(using: .png, properties: [:])?.write(to: url)
   }
 }
 
@@ -72,17 +122,19 @@ struct StatusLabel: View {
 
 struct RunBadge: View {
   let run: Run?
+  var size: CGFloat = 14
   var body: some View {
     Group {
       switch run?.status {
-      case .running: ProgressView().controlSize(.small)
-      case .ok: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
-      case .skipped: Image(systemName: "minus.circle.fill").foregroundStyle(.secondary).help("スキップ")
-      case .failed: Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
-      case nil: Image(systemName: "circle.dashed").foregroundStyle(.secondary)
+      case .running: ProgressView().controlSize(.small).tint(Theme.clay)
+      case .ok: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
+      case .skipped: Image(systemName: "minus.circle.fill").foregroundStyle(Theme.muted)
+      case .failed: Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.fail)
+      case nil: Image(systemName: "circle.dashed").foregroundStyle(Theme.muted)
       }
     }
-    .frame(width: 16)
+    .font(.system(size: size))
+    .frame(width: size + 4)
   }
 }
 
@@ -109,6 +161,14 @@ func nextText(_ d: Date?) -> String {
   return d.formatted(date: sameDay ? .omitted : .abbreviated, time: .shortened)
 }
 
+func relativeText(_ d: Date) -> String {
+  let s = Int(Date().timeIntervalSince(d))
+  if s < 60 { return "\(max(s, 0)) 秒前" }
+  if s < 3600 { return "\(s / 60) 分前" }
+  if s < 86400 { return "\(s / 3600) 時間前" }
+  return "\(s / 86400) 日前"
+}
+
 // MARK: - Menu
 
 struct MenuContent: View {
@@ -116,35 +176,40 @@ struct MenuContent: View {
   let open: (String?, Run.ID?) -> Void
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text("ccjobs").font(.headline)
+    let failed = store.jobs.filter { $0.enabled && store.lastFinished($0.name)?.failed == true }.count
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 8) {
+        Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 22, height: 22)
+        Text("ccjobs").font(Theme.serif(18, .medium)).foregroundStyle(Theme.ink)
+        Spacer()
+        Text(failed > 0 ? "失敗 \(failed)" : "すべて正常")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(failed > 0 ? Theme.fail : Theme.ok)
+          .padding(.horizontal, 8).padding(.vertical, 3)
+          .background((failed > 0 ? Theme.fail : Theme.ok).opacity(0.13), in: Capsule())
+      }
       if !store.notificationsAllowed {
-        HStack {
-          Image(systemName: "bell.slash.fill").foregroundStyle(.orange)
-          Text("通知がオフ。失敗しても知らせられない").font(.caption)
-          Spacer()
-          Button("設定を開く") {
-            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
-          }
+        Banner(text: "通知がオフ。失敗しても知らせられない", action: "設定を開く") {
+          NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
         }
       }
-      if let e = store.registryError {
-        Label(e, systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.orange)
+      if let e = store.registryError { Banner(text: e) }
+      VStack(spacing: 2) {
+        ForEach(store.jobs) { s in MenuJobRow(store: store, spec: s, open: open) }
       }
-      ForEach(store.jobs) { s in
-        MenuJobRow(store: store, spec: s, open: open)
-      }
-      Divider()
-      Toggle("ログイン時に起動", isOn: Binding(get: { store.loginItemEnabled }, set: { store.setLoginItem($0) }))
-        .toggleStyle(.checkbox)
+      .card(padding: 6)
       HStack {
-        Button("ウィンドウを開く") { open(nil, nil) }
+        Toggle("ログイン時に起動", isOn: Binding(get: { store.loginItemEnabled }, set: { store.setLoginItem($0) }))
+          .toggleStyle(.checkbox).font(.system(size: 12)).foregroundStyle(Theme.muted)
         Spacer()
-        Button("終了") { NSApp.terminate(nil) }
+        Button("終了") { NSApp.terminate(nil) }.buttonStyle(SecondaryButtonStyle())
+        Button("開く") { open(nil, nil) }.buttonStyle(PrimaryButtonStyle())
       }
     }
-    .padding(12)
-    .frame(width: 380)
+    .padding(14)
+    .frame(width: 400)
+    .background(Theme.canvas)
+    .tint(Theme.clay)
   }
 }
 
@@ -156,30 +221,49 @@ struct MenuJobRow: View {
   var body: some View {
     let run = store.latest(spec.name)
     let _ = store.tick
-    HStack(spacing: 8) {
+    HStack(spacing: 10) {
       RunBadge(run: run)
-      VStack(alignment: .leading, spacing: 2) {
-        Text(spec.name).font(.system(.body, design: .monospaced))
-          .foregroundStyle(spec.enabled ? .primary : .secondary)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(spec.name).font(.system(size: 13, weight: .medium)).foregroundStyle(spec.enabled ? Theme.ink : Theme.muted)
         Group {
           if !store.problems(spec.name).isEmpty {
-            Text("設定に問題がある").foregroundStyle(.orange)
+            Text("設定に問題がある").foregroundStyle(Theme.clay)
           } else if !spec.enabled {
             Text("無効")
           } else if let run {
-            Text(run.start, style: .relative) + Text(" 前・\(runResultText(run))・次 \(nextText(store.nextRun(spec.name)))")
+            Text("\(relativeText(run.start))・\(runResultText(run))")
           } else {
-            Text("次 \(nextText(store.nextRun(spec.name)))")
+            Text("未実行")
           }
         }
-        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+        .font(.system(size: 11)).foregroundStyle(Theme.muted).lineLimit(1)
       }
       Spacer()
-      Button { store.runNow(spec.name) } label: { Image(systemName: "play.fill") }
-        .buttonStyle(.borderless).help("今すぐ実行").disabled(store.isActive(spec.name))
-      Button { open(spec.name, run?.id) } label: { Image(systemName: "doc.text") }
-        .buttonStyle(.borderless).help("開く")
+      if spec.enabled, store.problems(spec.name).isEmpty {
+        Text(nextText(store.nextRun(spec.name))).font(.system(size: 11)).foregroundStyle(Theme.muted)
+      }
+      Button { store.runNow(spec.name) } label: { Image(systemName: "play.fill").font(.system(size: 10)) }
+        .buttonStyle(.borderless).foregroundStyle(Theme.clay).help("今すぐ実行").disabled(store.isActive(spec.name))
+      Button { open(spec.name, run?.id) } label: { Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold)) }
+        .buttonStyle(.borderless).foregroundStyle(Theme.muted).help("開く")
     }
+    .padding(.horizontal, 8).padding(.vertical, 6)
+  }
+}
+
+struct Banner: View {
+  let text: String
+  var action: String?
+  var perform: (() -> Void)?
+  var body: some View {
+    HStack(spacing: 8) {
+      Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Theme.clay)
+      Text(text).font(.system(size: 12)).foregroundStyle(Theme.ink).lineLimit(2)
+      Spacer()
+      if let action, let perform { Button(action, action: perform).buttonStyle(SecondaryButtonStyle()) }
+    }
+    .padding(10)
+    .background(Theme.clay.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
   }
 }
 
@@ -190,50 +274,96 @@ struct MainView: View {
   let ui: UIState
 
   var body: some View {
-    NavigationSplitView {
-      List(selection: Binding(get: { ui.selectedJob }, set: { ui.selectedJob = $0; ui.selectedRun = nil })) {
-        ForEach(store.jobs) { s in
-          SidebarRow(store: store, spec: s).tag(s.name)
-        }
-      }
-      .safeAreaInset(edge: .bottom) {
-        HStack {
-          Button { ui.editor = EditorState(spec: nil) } label: { Label("ジョブを追加", systemImage: "plus") }
-            .buttonStyle(.borderless)
-          Spacer()
-        }
-        .padding(8)
-      }
-      .navigationSplitViewColumnWidth(min: 200, ideal: 240)
-    } detail: {
-      if let name = ui.selectedJob, let s = store.spec(name) {
-        JobDetail(store: store, ui: ui, spec: s)
-      } else {
-        Text(store.registryError ?? "左からジョブを選ぶ").foregroundStyle(.secondary)
+    HStack(spacing: 0) {
+      Sidebar(store: store, ui: ui).frame(width: 260)
+      Rectangle().fill(Theme.border).frame(width: 1)
+      Group {
+        if let name = ui.selectedJob, let s = store.spec(name) {
+          JobDetail(store: store, ui: ui, spec: s)
+        } else {
+          VStack(spacing: 8) {
+            Text("ジョブを選ぶ").font(Theme.serif(22)).foregroundStyle(Theme.ink)
+            Text(store.registryError ?? "左の一覧から選ぶか、新しく追加する").foregroundStyle(Theme.muted)
+          }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
       }
+      .background(Theme.canvas)
     }
     .sheet(isPresented: Binding(get: { ui.editor != nil }, set: { if !$0 { ui.editor = nil } })) {
       if let editor = ui.editor { EditorView(store: store, ui: ui, editor: editor) }
     }
-    .frame(minWidth: 900, minHeight: 520)
+    .tint(Theme.clay)
+    .frame(minWidth: 980, minHeight: 600)
+    .ignoresSafeArea()
+  }
+}
+
+struct Sidebar: View {
+  let store: Store
+  let ui: UIState
+
+  var body: some View {
+    let _ = store.tick
+    let failed = store.jobs.filter { $0.enabled && store.lastFinished($0.name)?.failed == true }.count
+    VStack(alignment: .leading, spacing: 0) {
+      HStack(spacing: 10) {
+        Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 30, height: 30)
+        VStack(alignment: .leading, spacing: 0) {
+          Text("ccjobs").font(Theme.serif(21, .medium)).foregroundStyle(Theme.ink)
+          Text("\(store.jobs.count) ジョブ" + (failed > 0 ? "・失敗 \(failed)" : "・すべて正常"))
+            .font(.system(size: 11)).foregroundStyle(failed > 0 ? Theme.fail : Theme.muted)
+        }
+      }
+      .padding(.horizontal, 18).padding(.top, 40).padding(.bottom, 18)
+
+      Text("ジョブ").font(.system(size: 11, weight: .semibold)).foregroundStyle(Theme.muted)
+        .padding(.horizontal, 20).padding(.bottom, 6)
+      ScrollView {
+        VStack(spacing: 2) {
+          ForEach(store.jobs) { s in
+            SidebarRow(store: store, spec: s, selected: ui.selectedJob == s.name)
+              .contentShape(Rectangle())
+              .onTapGesture {
+                ui.selectedJob = s.name
+                ui.selectedRun = store.latest(s.name)?.id
+              }
+          }
+        }
+        .padding(.horizontal, 10)
+      }
+      Spacer(minLength: 0)
+      Button { ui.editor = EditorState(spec: nil) } label: {
+        Label("ジョブを追加", systemImage: "plus").font(.system(size: 13, weight: .medium))
+      }
+      .buttonStyle(.borderless).foregroundStyle(Theme.clay)
+      .padding(18)
+    }
+    .frame(maxHeight: .infinity, alignment: .top)
+    .background(Theme.sidebar)
   }
 }
 
 struct SidebarRow: View {
   let store: Store
   let spec: JobSpec
+  let selected: Bool
+
   var body: some View {
-    let _ = store.tick
-    HStack(spacing: 8) {
+    let hasProblem = !store.problems(spec.name).isEmpty
+    HStack(spacing: 10) {
       RunBadge(run: store.latest(spec.name))
-      VStack(alignment: .leading, spacing: 2) {
-        Text(spec.name).font(.system(.body, design: .monospaced))
-        Text(!store.problems(spec.name).isEmpty ? "設定に問題がある" : spec.enabled ? "次 \(nextText(store.nextRun(spec.name)))" : "無効")
-          .font(.caption).foregroundStyle(store.problems(spec.name).isEmpty ? Color.secondary : .orange)
+      VStack(alignment: .leading, spacing: 1) {
+        Text(spec.name).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundStyle(Theme.ink)
+        Text(hasProblem ? "設定に問題がある" : spec.enabled ? "次 \(nextText(store.nextRun(spec.name)))" : "無効")
+          .font(.system(size: 11)).foregroundStyle(hasProblem ? Theme.clay : Theme.muted)
       }
+      Spacer()
     }
-    .opacity(spec.enabled ? 1 : 0.6)
+    .padding(.horizontal, 10).padding(.vertical, 7)
+    .background(selected ? Theme.card : .clear, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(selected ? Theme.border : .clear))
+    .opacity(spec.enabled ? 1 : 0.55)
   }
 }
 
@@ -244,69 +374,123 @@ struct JobDetail: View {
 
   var body: some View {
     let _ = store.tick
-    VStack(alignment: .leading, spacing: 10) {
-      HStack(alignment: .firstTextBaseline) {
-        Text(spec.name).font(.system(.title2, design: .monospaced))
-        if let d = spec.description, !d.isEmpty { Text(d).foregroundStyle(.secondary) }
+    let latest = store.latest(spec.name)
+    let finished = store.lastFinished(spec.name)
+    VStack(alignment: .leading, spacing: 18) {
+      HStack(alignment: .center, spacing: 12) {
+        VStack(alignment: .leading, spacing: 4) {
+          HStack(spacing: 10) {
+            Text(spec.name).font(Theme.serif(28)).foregroundStyle(Theme.ink)
+            StatusPill(run: latest)
+          }
+          Text(spec.description ?? "説明なし").font(.system(size: 13)).foregroundStyle(Theme.muted)
+        }
         Spacer()
         Toggle("有効", isOn: Binding(get: { spec.enabled }, set: { store.setEnabled(spec.name, $0) }))
-        Button("今すぐ実行") { store.runNow(spec.name) }.disabled(store.isActive(spec.name))
-        Button("停止") { store.stop(spec.name, reason: "manual") }.disabled(!store.isActive(spec.name))
-        Button("編集") { ui.editor = EditorState(spec: spec) }
-      }
-      ForEach(store.problems(spec.name), id: \.self) { p in
-        Label(p, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
-      }
-      Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
-        GridRow { Text("スケジュール").foregroundStyle(.secondary); Text(spec.scheduleText) }
-        GridRow { Text("次の実行").foregroundStyle(.secondary); Text(spec.enabled ? nextText(store.nextRun(spec.name)) : "無効") }
-        GridRow { Text("タイムアウト").foregroundStyle(.secondary); Text(spec.timeout ?? "30m（既定）") }
-        GridRow {
-          Text("コマンド").foregroundStyle(.secondary)
-          HStack {
-            Text(spec.command).font(.system(.callout, design: .monospaced)).textSelection(.enabled)
-            Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: spec.expandedCommand)]) } label: {
-              Image(systemName: "folder")
-            }.buttonStyle(.borderless).help("Finder で表示")
-          }
+          .toggleStyle(.switch).controlSize(.small).font(.system(size: 12)).foregroundStyle(Theme.muted)
+        if store.isActive(spec.name) {
+          Button("停止") { store.stop(spec.name, reason: "manual") }.buttonStyle(SecondaryButtonStyle())
         }
+        Button("編集") { ui.editor = EditorState(spec: spec) }.buttonStyle(SecondaryButtonStyle())
+        Button { store.runNow(spec.name) } label: { Label("今すぐ実行", systemImage: "play.fill") }
+          .buttonStyle(PrimaryButtonStyle()).disabled(store.isActive(spec.name))
       }
-      .font(.callout)
-      Divider()
-      HSplitView {
-        RunTable(store: store, ui: ui, runs: store.runs(of: spec.name)).frame(minWidth: 380)
+      .padding(.top, 22)
+
+      ForEach(store.problems(spec.name), id: \.self) { Banner(text: $0) }
+
+      HStack(spacing: 12) {
+        StatCard(label: "スケジュール", value: spec.scheduleText)
+        StatCard(label: "次の実行", value: spec.enabled ? nextText(store.nextRun(spec.name)) : "無効")
+        StatCard(label: "前回の結果", value: finished.map { "\($0.failed ? "失敗" : "成功")・\(relativeText($0.start))" } ?? "-",
+                 color: finished?.failed == true ? Theme.fail : nil)
+        StatCard(label: "タイムアウト", value: spec.timeout ?? "30m")
+      }
+
+      HStack(spacing: 6) {
+        Image(systemName: "terminal").foregroundStyle(Theme.muted)
+        Text(spec.command).font(Theme.mono).foregroundStyle(Theme.muted).textSelection(.enabled)
+        Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: spec.expandedCommand)]) } label: {
+          Image(systemName: "arrow.up.forward.square")
+        }
+        .buttonStyle(.borderless).foregroundStyle(Theme.muted).help("Finder で表示")
+      }
+      .font(.system(size: 12))
+
+      HStack(alignment: .top, spacing: 16) {
+        RunList(store: store, ui: ui, runs: store.runs(of: spec.name)).frame(width: 400)
         Group {
           if let id = ui.selectedRun, let run = store.runs[id], run.job == spec.name {
             RunDetail(store: store, run: run)
           } else {
-            Text("実行を選ぶ").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            Text("実行を選ぶ").foregroundStyle(Theme.muted).frame(maxWidth: .infinity, maxHeight: .infinity).card()
           }
         }
-        .frame(minWidth: 320)
+        .frame(maxWidth: .infinity)
       }
+      .frame(maxHeight: .infinity)
     }
-    .padding(14)
+    .padding(.horizontal, 28).padding(.bottom, 24)
   }
 }
 
-struct RunTable: View {
+struct StatCard: View {
+  let label: String
+  let value: String
+  var color: Color?
+  var body: some View {
+    VStack(alignment: .leading, spacing: 6) {
+      Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
+      Text(value).font(Theme.serif(17)).foregroundStyle(color ?? Theme.ink).lineLimit(1).minimumScaleFactor(0.7)
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .card(padding: 14)
+  }
+}
+
+struct RunList: View {
   let store: Store
   let ui: UIState
   let runs: [Run]
 
   var body: some View {
-    Table(runs, selection: Binding(get: { ui.selectedRun }, set: { ui.selectedRun = $0 })) {
-      TableColumn("") { RunBadge(run: $0) }.width(20)
-      TableColumn("開始") { Text($0.start.formatted(date: .numeric, time: .standard)) }.width(min: 130, ideal: 150)
-      TableColumn("契機") { Text(triggerText[$0.trigger] ?? $0.trigger) }.width(60)
-      TableColumn("所要") { Text($0.running ? "実行中" : formatDuration($0.duration)) }.width(70)
-      TableColumn("結果") { Text(runResultText($0)).lineLimit(1) }
-    }
-    .contextMenu(forSelectionType: Run.ID.self) { ids in
-      Button("ログをエディタで開く") {
-        for id in ids { if let log = store.runs[id]?.log { openText(log) } }
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text("実行履歴").font(Theme.serif(17, .medium)).foregroundStyle(Theme.ink)
+        Spacer()
+        Text("\(runs.count) 回").font(.system(size: 11)).foregroundStyle(Theme.muted)
+      }
+      .padding(.horizontal, 6)
+      ScrollView {
+        LazyVStack(spacing: 1) {
+          ForEach(runs) { r in
+            RunRow(run: r, selected: ui.selectedRun == r.id)
+              .contentShape(Rectangle())
+              .onTapGesture { ui.selectedRun = r.id }
+              .contextMenu { Button("ログをエディタで開く") { openText(r.log) } }
+          }
+        }
       }
     }
+    .card(padding: 10)
+  }
+}
+
+struct RunRow: View {
+  let run: Run
+  let selected: Bool
+  var body: some View {
+    HStack(spacing: 10) {
+      RunBadge(run: run, size: 12)
+      Text(run.start.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute().second()))
+        .font(.system(size: 12).monospacedDigit()).foregroundStyle(Theme.ink)
+      Chip(text: triggerText[run.trigger] ?? run.trigger)
+      Text(runResultText(run)).font(.system(size: 12)).foregroundStyle(run.failed ? Theme.fail : Theme.muted).lineLimit(1)
+      Spacer()
+      Text(run.running ? "" : formatDuration(run.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.muted)
+    }
+    .padding(.horizontal, 8).padding(.vertical, 6)
+    .background(selected ? Theme.clay.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
   }
 }
 
@@ -317,37 +501,45 @@ struct RunDetail: View {
   var body: some View {
     let _ = store.tick
     let text = (try? String(contentsOfFile: run.log, encoding: .utf8)) ?? "(ログがない)"
-    VStack(alignment: .leading, spacing: 8) {
-      HStack {
-        RunBadge(run: run)
-        Text(runResultText(run)).font(.headline).lineLimit(2)
+    VStack(alignment: .leading, spacing: 10) {
+      HStack(spacing: 10) {
+        StatusPill(run: run)
+        Text(runResultText(run)).font(Theme.serif(18)).foregroundStyle(Theme.ink).lineLimit(2)
       }
-      HStack(spacing: 12) {
-        Text(run.start.formatted(date: .numeric, time: .standard))
-        Text(triggerText[run.trigger] ?? run.trigger)
-        Text(run.running ? "実行中" : formatDuration(run.duration))
-        if let exit = run.exit { Text("exit \(exit)") }
+      HStack(spacing: 8) {
+        Chip(text: triggerText[run.trigger] ?? run.trigger)
+        Text(run.start.formatted(date: .abbreviated, time: .standard))
+        Text("・\(run.running ? "実行中" : formatDuration(run.duration))")
+        if let exit = run.exit { Text("・exit \(exit)") }
       }
-      .font(.caption).foregroundStyle(.secondary)
+      .font(.system(size: 12)).foregroundStyle(Theme.muted)
       if let s = run.session {
-        HStack {
-          Image(systemName: "bubble.left.and.text.bubble.right")
-          Text(s.name.map { "\($0)（\(s.id)）" } ?? s.id).font(.system(.caption, design: .monospaced)).textSelection(.enabled)
+        HStack(spacing: 8) {
+          Image(systemName: "bubble.left.and.text.bubble.right.fill").foregroundStyle(Theme.clay)
+          VStack(alignment: .leading, spacing: 1) {
+            Text(s.name ?? "Claude セッション").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink)
+            Text(s.id).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted).textSelection(.enabled)
+          }
+          Spacer()
           Button("再開コマンドをコピー") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString("claude --resume \(s.id)", forType: .string)
           }
+          .buttonStyle(SecondaryButtonStyle())
         }
+        .padding(10)
+        .background(Theme.clay.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
       }
-      Divider()
       ScrollView {
         Text(text.isEmpty ? "(出力なし)" : text)
-          .font(.system(.callout, design: .monospaced))
+          .font(Theme.mono).foregroundStyle(Theme.ink)
           .textSelection(.enabled)
           .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(12)
       }
+      .background(Theme.well, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
-    .padding(10)
+    .card()
   }
 }
 
@@ -393,41 +585,54 @@ struct EditorView: View {
   var body: some View {
     let spec = editor.spec
     let problems = spec.problems(among: store.jobs.filter { $0.name != editor.originalName })
-    VStack(alignment: .leading, spacing: 12) {
-      Text(editor.originalName == nil ? "ジョブを追加" : "\(editor.originalName!) を編集").font(.headline)
-      Form {
-        TextField("名前", text: $editor.name)
-        HStack {
-          TextField("コマンド", text: $editor.command)
-          Button("選択…") {
-            let panel = NSOpenPanel()
-            panel.canChooseDirectories = false
-            if panel.runModal() == .OK, let url = panel.url {
-              editor.command = url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+    VStack(alignment: .leading, spacing: 16) {
+      VStack(alignment: .leading, spacing: 4) {
+        Text(editor.originalName == nil ? "ジョブを追加" : editor.originalName!).font(Theme.serif(24)).foregroundStyle(Theme.ink)
+        Text("いつ・どう動かすかをここで決める。何をするかはスクリプトに書く。")
+          .font(.system(size: 12)).foregroundStyle(Theme.muted)
+      }
+      VStack(alignment: .leading, spacing: 12) {
+        Field(label: "名前") { TextField("", text: $editor.name, prompt: Text("check-something")) }
+        Field(label: "コマンド") {
+          HStack {
+            TextField("", text: $editor.command, prompt: Text("~/.ccjobs/jobs/check-something.sh"))
+            Button("選択…") {
+              let panel = NSOpenPanel()
+              panel.canChooseDirectories = false
+              if panel.runModal() == .OK, let url = panel.url {
+                editor.command = url.path.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+              }
             }
+            .buttonStyle(SecondaryButtonStyle())
           }
         }
-        Picker("スケジュール", selection: $editor.useCron) {
-          Text("cron").tag(true)
-          Text("間隔").tag(false)
+        Field(label: "スケジュール") {
+          VStack(alignment: .leading, spacing: 6) {
+            Picker("", selection: $editor.useCron) {
+              Text("cron").tag(true)
+              Text("間隔").tag(false)
+            }
+            .pickerStyle(.segmented).labelsHidden().frame(width: 160)
+            if editor.useCron {
+              TextField("", text: $editor.cron, prompt: Text("0,15,30,45 * * * *")).font(Theme.mono)
+            } else {
+              TextField("", text: $editor.every, prompt: Text("36h")).font(Theme.mono)
+            }
+            SchedulePreview(spec: spec)
+          }
         }
-        .pickerStyle(.segmented)
-        if editor.useCron {
-          TextField("cron 式", text: $editor.cron, prompt: Text("0,15,30,45 * * * *"))
-        } else {
-          TextField("間隔", text: $editor.every, prompt: Text("36h"))
+        HStack(alignment: .top, spacing: 16) {
+          Field(label: "タイムアウト") { TextField("", text: $editor.timeout, prompt: Text("30m")) }
+          Field(label: "有効") { Toggle("", isOn: $editor.enabled).toggleStyle(.switch).labelsHidden() }.frame(width: 80)
         }
-        TextField("タイムアウト", text: $editor.timeout, prompt: Text("30m（既定）"))
-        Toggle("有効", isOn: $editor.enabled)
-        TextField("説明", text: $editor.description)
+        Field(label: "説明") { TextField("", text: $editor.description, prompt: Text("何のためのジョブか")) }
       }
-      SchedulePreview(spec: spec)
-      ForEach(problems, id: \.self) { p in
-        Label(p, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange).font(.callout)
-      }
+      .textFieldStyle(.roundedBorder)
+      .card()
+      ForEach(problems, id: \.self) { Banner(text: $0) }
       HStack {
         if let original = editor.originalName {
-          Button("削除", role: .destructive) {
+          Button("削除") {
             let alert = NSAlert()
             alert.messageText = "\(original) を削除する？"
             alert.informativeText = "登録簿から消える。スクリプト、状態、履歴は残る。"
@@ -439,20 +644,36 @@ struct EditorView: View {
               ui.editor = nil
             }
           }
+          .buttonStyle(.borderless).foregroundStyle(Theme.fail)
         }
         Spacer()
-        Button("キャンセル") { ui.editor = nil }.keyboardShortcut(.cancelAction)
+        Button("キャンセル") { ui.editor = nil }.buttonStyle(SecondaryButtonStyle()).keyboardShortcut(.cancelAction)
         Button("保存") {
           store.save(spec, replacing: editor.originalName)
           ui.selectedJob = spec.name
           ui.editor = nil
         }
+        .buttonStyle(PrimaryButtonStyle())
         .keyboardShortcut(.defaultAction)
         .disabled(!problems.isEmpty)
       }
     }
-    .padding(18)
-    .frame(width: 520)
+    .padding(24)
+    .frame(width: 560)
+    .background(Theme.canvas)
+    .tint(Theme.clay)
+  }
+}
+
+struct Field<Content: View>: View {
+  let label: String
+  @ViewBuilder let content: Content
+  var body: some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
+      content
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
   }
 }
 
@@ -462,9 +683,9 @@ struct SchedulePreview: View {
     let times: [Date] = {
       guard (try? spec.parsedSchedule()) != nil else { return [] }
       var out: [Date] = []
-      var last: Date? = nil
+      var last = Date()
       for _ in 0..<3 {
-        guard let n = spec.nextRun(after: last ?? Date(), since: Date()) else { break }
+        guard let n = spec.nextRun(after: last, since: Date()) else { break }
         out.append(n)
         last = n
       }
@@ -472,7 +693,7 @@ struct SchedulePreview: View {
     }()
     if !times.isEmpty {
       Text("次の実行: " + times.map { $0.formatted(date: .abbreviated, time: .shortened) }.joined(separator: "、"))
-        .font(.caption).foregroundStyle(.secondary)
+        .font(.system(size: 11)).foregroundStyle(Theme.muted)
     }
   }
 }

@@ -93,6 +93,12 @@ final class Store {
 
   // MARK: Lifecycle
 
+  // Loads the registry and history without scheduling, writing or signalling anything (for --snapshot).
+  func startReadOnly() {
+    loadRegistry()
+    loadHistory(closeStale: false)
+  }
+
   func start() {
     try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
     notifier.onRerun = { [weak self] job in self?.runNow(job, trigger: "manual") }
@@ -415,12 +421,13 @@ final class Store {
     }
   }
 
-  private func loadHistory() {
+  private func loadHistory(closeStale: Bool = true) {
     guard let text = try? String(contentsOf: historyFile, encoding: .utf8) else { return }
     let dec = JSONDecoder()
     for line in text.split(separator: "\n") {
       if let r = try? dec.decode(Record.self, from: Data(line.utf8)) { apply(r) }
     }
+    guard closeStale else { return }
     // A run without an end was cut off by an app crash or kill. If it is somehow still alive, nothing supervises
     // it (no timeout, no duplicate guard), so stop it. Either way, close it in the history.
     for run in runs.values where run.running {

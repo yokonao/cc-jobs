@@ -38,6 +38,8 @@ The app knows nothing about Claude, prompts or what a job checks. A script knows
 ```
 
 - `schedule` is either `{ "cron": "<5-field cron>" }` (weekday 0 = Sunday) or `{ "every": "36h" }`.
+- `schedule.skip_dates` (optional, cron only) is a file of dates the job does not run on: one `YYYY-MM-DD` per line, anything after the date is a note, `#` starts a comment. Slots on those dates are not scheduled, so they leave no run in the history. The app rereads the file when it changes.
+- `schedule.catchup_within` (optional, e.g. `12h`) drops missed slots instead of catching them up when even the latest one is older than this. The job then waits for its next slot, again leaving no run. Without it, missed slots are caught up however late.
 - `timeout` defaults to `30m` and counts awake time only, so a run frozen by sleep keeps its budget after wake.
 - `name` is the job's identity: history, state dir and notifications key on it. Renaming a job starts it fresh.
 - `title` (optional) is the human-readable name shown in the UI and notifications. Changing it changes nothing else.

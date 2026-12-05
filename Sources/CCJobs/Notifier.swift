@@ -4,6 +4,7 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
   private let center = UNUserNotificationCenter.current()
   var onRerun: ((String) -> Void)?
+  var onOpen: ((String?) -> Void)?
   var debugLog: URL?
 
   private func debug(_ message: String) {
@@ -17,7 +18,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
   func setup() {
     center.delegate = self
-    let open = UNNotificationAction(identifier: "open-log", title: "ログを開く")
+    let open = UNNotificationAction(identifier: "open", title: "詳細を開く")
     let rerun = UNNotificationAction(identifier: "rerun", title: "再実行")
     center.setNotificationCategories([
       UNNotificationCategory(identifier: "run", actions: [open, rerun], intentIdentifiers: [])
@@ -37,14 +38,14 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     }
   }
 
-  func post(job: String, title: String, body: String, log: String) {
+  func post(job: String, runID: String?, title: String, body: String) {
     let c = UNMutableNotificationContent()
     c.title = title
     c.body = body
     c.sound = .default
     c.categoryIdentifier = "run"
     c.threadIdentifier = job
-    c.userInfo = ["job": job, "log": log]
+    c.userInfo = ["job": job, "run": runID ?? ""]
     // One identifier per job: a new result replaces the previous notification instead of piling up.
     center.add(UNNotificationRequest(identifier: "ccjobs.\(job)", content: c, trigger: nil)) { error in
       self.debug("post \(job): \(title) error=\(String(describing: error))")
@@ -60,12 +61,12 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
                               withCompletionHandler completionHandler: @escaping () -> Void) {
     let info = response.notification.request.content.userInfo
     let job = info["job"] as? String ?? ""
-    let log = info["log"] as? String ?? ""
+    let run = info["run"] as? String ?? ""
     DispatchQueue.main.async {
       if response.actionIdentifier == "rerun" {
         self.onRerun?(job)
-      } else if !log.isEmpty {
-        openText(log)
+      } else {
+        self.onOpen?(run.isEmpty ? nil : run)
       }
     }
     completionHandler()

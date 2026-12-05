@@ -32,6 +32,9 @@ final class Store {
   private(set) var runs: [String: Run] = [:]
   private(set) var jobs: [String] = []
   private(set) var notificationsAllowed = true
+  // Bumped on every poll while something runs, so open log views re-read their file.
+  private(set) var tick = 0
+  @ObservationIgnored var onOpenRun: ((Run.ID?) -> Void)?
   @ObservationIgnored let notifier = Notifier()
   @ObservationIgnored private var offset: UInt64 = 0
   @ObservationIgnored private var pending = Data()
@@ -45,6 +48,7 @@ final class Store {
 
   func start() {
     notifier.onRerun = { [weak self] job in self?.runNow(job) }
+    notifier.onOpen = { [weak self] id in self?.onOpenRun?(id) }
     notifier.debugLog = root.appending(path: "app.log")
     notifier.setup()
     poll(notify: false)
@@ -89,6 +93,7 @@ final class Store {
     notifier.checkAllowed { [weak self] allowed in
       if self?.notificationsAllowed != allowed { self?.notificationsAllowed = allowed }
     }
+    if runs.values.contains(where: \.running) { tick += 1 }
     guard let h = try? FileHandle(forReadingFrom: history) else { return }
     defer { try? h.close() }
     let size = (try? h.seekToEnd()) ?? 0
@@ -122,10 +127,10 @@ final class Store {
       runs[r.id] = run
       guard notify else { return }
       if run.failed {
-        notifier.post(job: run.job, title: "✗ \(run.job) failed (exit \(run.exit ?? -1))",
-                      body: lastLine(of: run.log), log: run.log)
+        notifier.post(job: run.job, runID: run.id, title: "✗ \(run.job) failed (exit \(run.exit ?? -1))",
+                      body: lastLine(of: run.log))
       } else if previous?.failed == true {
-        notifier.post(job: run.job, title: "✓ \(run.job) recovered", body: "", log: run.log)
+        notifier.post(job: run.job, runID: run.id, title: "✓ \(run.job) recovered", body: "")
       }
     default:
       break

@@ -3,53 +3,83 @@ import Foundation
 import Observation
 import ServiceManagement
 
+enum RunStatus: String { case running, ok, skipped, failed }
+
+struct RunSession: Equatable {
+  let id: String
+  let name: String?
+}
+
 struct Run: Identifiable {
   let id: String
   let job: String
   let start: Date
+  let trigger: String
   let log: String
-  var pid: Int32?
+  let pid: Int32?
   var end: Date?
-  var exit: Int?
-  // Started before this app launch and never ended: the app quit or crashed mid-run.
-  var interrupted = false
+  var exit: Int32?
+  var status: RunStatus = .running
+  var reason: String?
+  var summary: String?
+  var session: RunSession?
 
-  var running: Bool { end == nil && !interrupted }
-  var failed: Bool { interrupted || (exit ?? 0) != 0 }
+  var running: Bool { status == .running }
+  var failed: Bool { status == .failed }
   var duration: TimeInterval? { end.map { $0.timeIntervalSince(start) } }
 }
 
-private struct Record: Decodable {
-  let event: String
-  let id: String
-  let job: String
-  let at: Double
-  let log: String?
-  let exit: Int?
-  let pid: Int32?
+// history.jsonl is written by the app alone: a start record and an end record per run.
+private struct Record: Codable {
+  var event: String
+  var id: String
+  var job: String
+  var at: Double
+  var trigger: String?
+  var pid: Int32?
+  var log: String?
+  var exit: Int32?
+  var status: String?
+  var reason: String?
+  var summary: String?
+  var session_id: String?
+  var session_name: String?
+}
+
+private final class ActiveRun {
+  let runID: String
+  let pid: pid_t
+  let uptimeStart = ProcessInfo.processInfo.systemUptime
+  let outPath: String
+  var stopReason: String?
+  var source: DispatchSourceProcess?
+  init(runID: String, pid: pid_t, outPath: String) {
+    self.runID = runID
+    self.pid = pid
+    self.outPath = outPath
+  }
 }
 
 enum Overall { case ok, running, failed }
 
 @Observable
 final class Store {
+  static let killGrace: TimeInterval = 10
+
   let root: URL
+  private(set) var registry = Registry()
+  private(set) var registryError: String?
   private(set) var runs: [String: Run] = [:]
-  private(set) var configs: [JobConfig] = []
-  private(set) var configError: String?
   private(set) var notificationsAllowed = true
   private(set) var loginItemEnabled = SMAppService.mainApp.status == .enabled
-  // Bumped on every poll, so relative times and open log views refresh.
+  // Bumped every scheduler tick, so relative times and open log views refresh.
   private(set) var tick = 0
-  @ObservationIgnored var onOpenRun: ((Run.ID?) -> Void)?
+  @ObservationIgnored var onOpen: ((String?, Run.ID?) -> Void)?
   @ObservationIgnored let notifier = Notifier()
   @ObservationIgnored private let launchedAt = Date()
-  @ObservationIgnored private var active: [String: Process] = [:]  // job name -> process
-  // systemUptime does not advance during sleep, so a run frozen by sleep keeps its full budget after wake.
-  @ObservationIgnored private var startedAt: [String: TimeInterval] = [:]
+  @ObservationIgnored private var active: [String: ActiveRun] = [:]  // job name -> run
   @ObservationIgnored private var holdUntil = Date.distantPast
-  @ObservationIgnored private var offset: UInt64 = 0
-  @ObservationIgnored private var pending = Data()
+  @ObservationIgnored private var registryModified: Date?
   @ObservationIgnored private var timer: Timer?
   @ObservationIgnored private var activity: NSObjectProtocol?
 
@@ -57,13 +87,16 @@ final class Store {
     self.root = root
   }
 
-  var history: URL { root.appending(path: "history.jsonl") }
-  var configFile: URL { root.appending(path: "jobs.json") }
-  var jobs: [String] { configs.map(\.name) }
+  var registryFile: URL { root.appending(path: "jobs.json") }
+  private var historyFile: URL { root.appending(path: "history.jsonl") }
+  var jobs: [JobSpec] { registry.jobs }
+
+  // MARK: Lifecycle
 
   func start() {
-    notifier.onRerun = { [weak self] job in self?.runNow(job) }
-    notifier.onOpen = { [weak self] id in self?.onOpenRun?(id) }
+    try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    notifier.onRerun = { [weak self] job in self?.runNow(job, trigger: "manual") }
+    notifier.onOpen = { [weak self] job, run in self?.onOpen?(job, run) }
     notifier.debugLog = root.appending(path: "app.log")
     notifier.setup()
 
@@ -73,77 +106,271 @@ final class Store {
 
     // Stay paused through maintenance DarkWakes: they last a few seconds, post no didWake, and freeze any job
     // started in them. Only a full wake resumes, after a delay since the network is often not back yet.
-    NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.willSleepNotification, object: nil, queue: .main
-    ) { [weak self] _ in
+    let center = NSWorkspace.shared.notificationCenter
+    center.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
       self?.holdUntil = .distantFuture
       self?.notifier.debug("going to sleep; schedule paused")
     }
-    NSWorkspace.shared.notificationCenter.addObserver(
-      forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-    ) { [weak self] _ in
+    center.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
       self?.holdUntil = Date().addingTimeInterval(30)
       self?.notifier.debug("woke; holding the schedule for 30s")
     }
 
-    poll(notify: false)
-    reapOrphans()
-    timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-      self?.poll(notify: true)
-      self?.runDueJobs()
-    }
-    runDueJobs()
+    loadRegistry()
+    loadHistory()
+    timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.schedulerTick() }
+    schedulerTick()
   }
+
+  private func schedulerTick() {
+    if registryFileChanged() { loadRegistry() }
+    notifier.checkAllowed { [weak self] allowed in
+      if self?.notificationsAllowed != allowed { self?.notificationsAllowed = allowed }
+    }
+    stopOverdueRuns()
+    runDueJobs()
+    tick += 1
+  }
+
+  // Stops every run for app quit; calls `done` once all have exited or the kill grace has passed.
+  func stopAll(then done: @escaping () -> Void) {
+    guard !active.isEmpty else { return done() }
+    for job in active.keys { stop(job, reason: "quit") }
+    var remaining = 0
+    let check = Timer.scheduledTimer(withTimeInterval: 0.2, repeats: true) { [weak self] t in
+      remaining += 1
+      if self?.active.isEmpty ?? true || remaining > Int((Self.killGrace + 1) / 0.2) {
+        t.invalidate()
+        done()
+      }
+    }
+    RunLoop.main.add(check, forMode: .common)
+  }
+
+  // MARK: Registry
+
+  func spec(_ name: String) -> JobSpec? { jobs.first { $0.name == name } }
+
+  func problems(_ name: String) -> [String] {
+    guard let s = spec(name) else { return [] }
+    return s.problems(among: jobs.filter { $0.name != name })
+  }
+
+  private func registryFileChanged() -> Bool {
+    let m = (try? FileManager.default.attributesOfItem(atPath: registryFile.path))?[.modificationDate] as? Date
+    return m != registryModified
+  }
+
+  private func loadRegistry() {
+    registryModified = (try? FileManager.default.attributesOfItem(atPath: registryFile.path))?[.modificationDate] as? Date
+    guard let data = try? Data(contentsOf: registryFile) else {
+      registryError = "\(registryFile.path) がない。ジョブを追加すると作られる"
+      return
+    }
+    do {
+      let parsed = try JSONDecoder().decode(Registry.self, from: data)
+      guard parsed.version == 1 else { throw SpecError("version \(parsed.version) には対応していない") }
+      if parsed != registry { registry = parsed }
+      registryError = nil
+    } catch {
+      // Keep the last good registry so a typo in a hand edit does not stop every job.
+      registryError = "jobs.json を読めない: \(error)"
+    }
+  }
+
+  func save(_ spec: JobSpec, replacing oldName: String?) {
+    var r = registry
+    if let oldName, let i = r.jobs.firstIndex(where: { $0.name == oldName }) {
+      r.jobs[i] = spec
+    } else {
+      r.jobs.append(spec)
+    }
+    write(r)
+  }
+
+  func delete(_ name: String) {
+    var r = registry
+    r.jobs.removeAll { $0.name == name }
+    write(r)
+  }
+
+  func setEnabled(_ name: String, _ on: Bool) {
+    guard var s = spec(name) else { return }
+    s.enabled = on
+    save(s, replacing: name)
+  }
+
+  private func write(_ r: Registry) {
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+    do {
+      try enc.encode(r).write(to: registryFile, options: .atomic)
+      registry = r
+      registryError = nil
+      registryModified = (try? FileManager.default.attributesOfItem(atPath: registryFile.path))?[.modificationDate] as? Date
+    } catch {
+      registryError = "jobs.json を書けない: \(error.localizedDescription)"
+    }
+  }
+
+  // MARK: Queries
 
   var sortedRuns: [Run] { runs.values.sorted { $0.start > $1.start } }
 
-  func config(_ job: String) -> JobConfig? { configs.first { $0.name == job } }
+  func runs(of job: String) -> [Run] { runs.values.filter { $0.job == job }.sorted { $0.start > $1.start } }
 
-  func latest(_ job: String) -> Run? {
-    runs.values.filter { $0.job == job }.max { $0.start < $1.start }
-  }
+  func latest(_ job: String) -> Run? { runs.values.filter { $0.job == job }.max { $0.start < $1.start } }
 
-  // Status of the latest finished run, so a job that is running again still shows red until it recovers.
+  // Latest run that ended ok or failed. Skipped runs say nothing about health, so they neither show red nor
+  // end a failure streak.
   func lastFinished(_ job: String) -> Run? {
-    runs.values.filter { $0.job == job && !$0.running }.max { $0.start < $1.start }
+    runs.values.filter { $0.job == job && ($0.status == .ok || $0.status == .failed) }.max { $0.start < $1.start }
   }
 
   func isActive(_ job: String) -> Bool { active[job] != nil }
 
   func nextRun(_ job: String) -> Date? {
-    config(job)?.nextRun(lastStart: latest(job)?.start, since: launchedAt)
+    guard let s = spec(job), s.enabled, problems(job).isEmpty else { return nil }
+    return s.nextRun(after: latest(job)?.start, since: launchedAt)
   }
 
   var overall: Overall {
-    if jobs.contains(where: { lastFinished($0)?.failed == true }) { return .failed }
+    if jobs.contains(where: { $0.enabled && lastFinished($0.name)?.failed == true }) { return .failed }
     if !active.isEmpty { return .running }
     return .ok
   }
 
-  func runNow(_ job: String) {
-    guard active[job] == nil else { return }
-    let stamp = Date().formatted(.verbatim("\(year: .defaultDigits)\(month: .twoDigits)\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))\(minute: .twoDigits)\(second: .twoDigits)", timeZone: .current, calendar: .current))
-    let id = "\(stamp)-\(UUID().uuidString.prefix(6))"
-    let p = Process()
-    p.executableURL = root.appending(path: "bin/ccjobs-run")
-    p.arguments = [job]
-    p.environment = ProcessInfo.processInfo.environment.merging(["CCJOBS_ROOT": root.path, "CCJOBS_RUN_ID": id]) { $1 }
-    p.terminationHandler = { [weak self] _ in
-      DispatchQueue.main.async {
-        self?.active[job] = nil
-        self?.startedAt[job] = nil
-        self?.poll(notify: true)
-      }
-    }
-    do {
-      try p.run()
-      active[job] = p
-      startedAt[job] = ProcessInfo.processInfo.systemUptime
-      tick += 1
-    } catch {
-      notifier.debug("failed to start \(job): \(error)")
+  // MARK: Running
+
+  private func runDueJobs() {
+    let now = Date()
+    guard now >= holdUntil else { return }
+    for s in jobs where s.enabled && active[s.name] == nil {
+      guard let due = nextRun(s.name), due <= now else { continue }
+      // More than one slot behind means the app was not running or the Mac slept through it.
+      runNow(s.name, trigger: due < now.addingTimeInterval(-90) ? "catchup" : "schedule")
     }
   }
+
+  func runNow(_ job: String, trigger: String = "manual") {
+    guard active[job] == nil, let s = spec(job) else { return }
+    let problems = problems(job)
+    let fm = FileManager.default
+    let id = Self.newRunID()
+    let runDir = root.appending(path: "runs/\(job)")
+    let stateDir = root.appending(path: "state/\(job)")
+    let log = runDir.appending(path: "\(id).log").path
+    let out = runDir.appending(path: "\(id).out.jsonl").path
+    try? fm.createDirectory(at: runDir, withIntermediateDirectories: true)
+    try? fm.createDirectory(at: stateDir, withIntermediateDirectories: true)
+    fm.createFile(atPath: out, contents: nil)
+
+    let env = environment(job: job, runID: id, trigger: trigger, stateDir: stateDir.path, out: out)
+    let started = Date()
+    do {
+      guard problems.isEmpty else { throw SpecError(problems.joined(separator: "、")) }
+      let pid = try spawnJob(SpawnRequest(command: s.expandedCommand, workingDirectory: stateDir.path,
+                                          environment: env, logPath: log))
+      let a = ActiveRun(runID: id, pid: pid, outPath: out)
+      active[job] = a
+      record(Record(event: "start", id: id, job: job, at: started.timeIntervalSince1970, trigger: trigger, pid: pid, log: log))
+      a.source = watchExit(of: pid) { [weak self] code in self?.finish(job, code: code) }
+      notifier.debug("start \(job) trigger=\(trigger) pid=\(pid)")
+    } catch {
+      try? "ccjobs: could not start: \(error)\n".write(toFile: log, atomically: true, encoding: .utf8)
+      record(Record(event: "start", id: id, job: job, at: started.timeIntervalSince1970, trigger: trigger, log: log))
+      record(Record(event: "end", id: id, job: job, at: Date().timeIntervalSince1970, status: "failed",
+                    reason: "起動できない: \(error)"))
+    }
+  }
+
+  private func environment(job: String, runID: String, trigger: String, stateDir: String, out: String) -> [String: String] {
+    let home = NSHomeDirectory()
+    let defaultPath = "~/.local/bin:~/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    let path = (registry.path ?? defaultPath).split(separator: ":").map { ($0 as NSString).expandingTildeInPath }
+    return [
+      "HOME": home,
+      "USER": NSUserName(),
+      "LOGNAME": NSUserName(),
+      "TMPDIR": ProcessInfo.processInfo.environment["TMPDIR"] ?? "/tmp",
+      "LANG": "en_US.UTF-8",
+      "PATH": path.joined(separator: ":"),
+      "CCJOBS_CONTRACT": "1",
+      "CCJOBS_JOB": job,
+      "CCJOBS_RUN_ID": runID,
+      "CCJOBS_TRIGGER": trigger,
+      "CCJOBS_STATE_DIR": stateDir,
+      "CCJOBS_OUTPUT": out,
+    ]
+  }
+
+  private func finish(_ job: String, code: Int32) {
+    guard let a = active.removeValue(forKey: job) else { return }
+    a.source?.cancel()
+    var rec = Record(event: "end", id: a.runID, job: job, at: Date().timeIntervalSince1970, exit: code)
+    if let reason = a.stopReason {
+      rec.status = "failed"
+      rec.reason = reason == "timeout" ? "タイムアウト" : "アプリの終了で停止"
+    } else {
+      rec.status = code == 0 ? "ok" : code == 75 ? "skipped" : "failed"
+    }
+    let output = Self.readOutput(a.outPath)
+    rec.summary = output.summary
+    rec.session_id = output.session?.id
+    rec.session_name = output.session?.name
+
+    let previous = lastFinished(job)
+    record(rec)
+    notifier.debug("end \(job) exit=\(code) status=\(rec.status ?? "")")
+    guard let run = runs[a.runID] else { return }
+    if run.failed {
+      let what = run.reason ?? "exit \(code)"
+      notifier.post(job: job, runID: run.id, title: "✗ \(job) 失敗（\(what)）",
+                    body: run.summary ?? Self.lastLine(of: run.log))
+    } else if run.status == .ok, previous?.failed == true {
+      notifier.post(job: job, runID: run.id, title: "✓ \(job) 復旧", body: run.summary ?? "")
+    }
+  }
+
+  // Unknown types and malformed lines are ignored (contract: additive output types).
+  private static func readOutput(_ path: String) -> (summary: String?, session: RunSession?) {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return (nil, nil) }
+    var summary: String?
+    var session: RunSession?
+    for line in text.split(separator: "\n") {
+      guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+      switch obj["type"] as? String {
+      case "summary": summary = (obj["text"] as? String) ?? summary
+      case "session":
+        if let id = obj["id"] as? String { session = RunSession(id: id, name: obj["name"] as? String) }
+      default: break
+      }
+    }
+    return (summary, session)
+  }
+
+  func stop(_ job: String, reason: String) {
+    guard let a = active[job], a.stopReason == nil else { return }
+    a.stopReason = reason
+    notifier.debug("stop \(job) (\(reason)): SIGTERM to group \(a.pid)")
+    signalGroup(a.pid, SIGTERM)
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.killGrace) { [weak self] in
+      guard self?.active[job]?.runID == a.runID else { return }
+      self?.notifier.debug("stop \(job): still alive after \(Int(Self.killGrace))s; SIGKILL")
+      signalGroup(a.pid, SIGKILL)
+    }
+  }
+
+  // Timeouts count awake time only: systemUptime does not advance during sleep.
+  private func stopOverdueRuns() {
+    let uptime = ProcessInfo.processInfo.systemUptime
+    for (job, a) in active where a.stopReason == nil {
+      let limit = spec(job)?.timeoutSeconds ?? JobSpec.defaultTimeout
+      if uptime - a.uptimeStart > limit { stop(job, reason: "timeout") }
+    }
+  }
+
+  // MARK: Login item
 
   func setLoginItem(_ on: Bool) {
     do {
@@ -152,122 +379,69 @@ final class Store {
       notifier.debug("login item \(on ? "register" : "unregister") failed: \(error)")
     }
     loginItemEnabled = SMAppService.mainApp.status == .enabled
-    notifier.debug("login item status=\(SMAppService.mainApp.status.rawValue)")
   }
 
-  private func killOverdueJobs() {
-    let uptime = ProcessInfo.processInfo.systemUptime
-    for (job, p) in active {
-      let limit = config(job)?.timeout ?? JobConfig.defaultTimeout
-      if let started = startedAt[job], uptime - started > limit, p.isRunning {
-        notifier.debug("timeout \(job) after \(Int(limit))s awake; terminating")
-        p.terminate()
-      }
+  // MARK: History
+
+  private func record(_ r: Record) {
+    apply(r)
+    guard var line = try? JSONEncoder().encode(r) else { return }
+    line.append(UInt8(ascii: "\n"))
+    if let h = try? FileHandle(forWritingTo: historyFile) {
+      defer { try? h.close() }
+      _ = try? h.seekToEnd()
+      try? h.write(contentsOf: line)
+    } else {
+      try? line.write(to: historyFile)
     }
   }
 
-  // Runs left by a previous app instance are not supervised (no timeout, no duplicate guard), so stop them.
-  private func reapOrphans() {
-    for run in runs.values where run.interrupted {
-      guard let pid = run.pid, kill(pid, 0) == 0, commandLine(of: pid).contains("ccjobs-run \(run.job)") else { continue }
-      notifier.debug("orphan \(run.job) pid=\(pid) from a previous launch; terminating")
-      kill(pid, SIGTERM)
-    }
-  }
-
-  func terminateAll() {
-    for p in active.values where p.isRunning { p.terminate() }
-  }
-
-  private func commandLine(of pid: Int32) -> String {
-    let p = Process()
-    let out = Pipe()
-    p.executableURL = URL(fileURLWithPath: "/bin/ps")
-    p.arguments = ["-o", "command=", "-p", String(pid)]
-    p.standardOutput = out
-    guard (try? p.run()) != nil else { return "" }
-    p.waitUntilExit()
-    return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-  }
-
-  private func runDueJobs() {
-    killOverdueJobs()
-    let now = Date()
-    guard now >= holdUntil else { return }
-    for job in jobs where active[job] == nil {
-      if let next = nextRun(job), next <= now {
-        notifier.debug("scheduled run \(job) (due \(next))")
-        runNow(job)
-      }
-    }
-  }
-
-  private func reloadConfig() {
-    guard let data = try? Data(contentsOf: configFile) else {
-      configError = "\(configFile.path) がない"
-      return
-    }
-    do {
-      let parsed = try JSONDecoder().decode(JobsFile.self, from: data).jobs
-      if parsed != configs { configs = parsed }
-      if configError != nil { configError = nil }
-    } catch {
-      // Keep the last good config so a typo does not stop every job.
-      configError = "jobs.json を読めない: \(error.localizedDescription)"
-    }
-  }
-
-  private func poll(notify: Bool) {
-    reloadConfig()
-    notifier.checkAllowed { [weak self] allowed in
-      if self?.notificationsAllowed != allowed { self?.notificationsAllowed = allowed }
-    }
-    tick += 1
-    guard let h = try? FileHandle(forReadingFrom: history) else { return }
-    defer { try? h.close() }
-    let size = (try? h.seekToEnd()) ?? 0
-    if size < offset { offset = 0; pending = Data(); runs = [:] }  // truncated or rotated
-    guard size > offset else { return }
-    try? h.seek(toOffset: offset)
-    pending.append(h.readDataToEndOfFile())
-    offset = size
-
-    // Keep a trailing partial line for the next poll.
-    guard let lastNL = pending.lastIndex(of: UInt8(ascii: "\n")) else { return }
-    let complete = pending[..<lastNL]
-    pending = Data(pending[(lastNL + 1)...])
-
-    for line in complete.split(separator: UInt8(ascii: "\n")) {
-      guard let r = try? JSONDecoder().decode(Record.self, from: Data(line)) else { continue }
-      apply(r, notify: notify)
-    }
-  }
-
-  private func apply(_ r: Record, notify: Bool) {
+  private func apply(_ r: Record) {
     let at = Date(timeIntervalSince1970: r.at)
     switch r.event {
     case "start":
-      runs[r.id] = Run(id: r.id, job: r.job, start: at, log: r.log ?? "", pid: r.pid, interrupted: at < launchedAt)
+      runs[r.id] = Run(id: r.id, job: r.job, start: at, trigger: r.trigger ?? "schedule", log: r.log ?? "", pid: r.pid)
     case "end":
-      let previous = lastFinished(r.job)
       guard var run = runs[r.id] else { return }
       run.end = at
       run.exit = r.exit
-      run.interrupted = false
+      run.status = RunStatus(rawValue: r.status ?? "") ?? ((r.exit ?? 1) == 0 ? .ok : .failed)
+      run.reason = r.reason
+      run.summary = r.summary
+      run.session = r.session_id.map { RunSession(id: $0, name: r.session_name) }
       runs[r.id] = run
-      guard notify else { return }
-      if run.failed {
-        notifier.post(job: run.job, runID: run.id, title: "✗ \(run.job) failed (exit \(run.exit ?? -1))",
-                      body: lastLine(of: run.log))
-      } else if previous?.failed == true {
-        notifier.post(job: run.job, runID: run.id, title: "✓ \(run.job) recovered", body: "")
-      }
     default:
       break
     }
   }
 
-  private func lastLine(of path: String) -> String {
+  private func loadHistory() {
+    guard let text = try? String(contentsOf: historyFile, encoding: .utf8) else { return }
+    let dec = JSONDecoder()
+    for line in text.split(separator: "\n") {
+      if let r = try? dec.decode(Record.self, from: Data(line.utf8)) { apply(r) }
+    }
+    // A run without an end was cut off by an app crash or kill. If it is somehow still alive, nothing supervises
+    // it (no timeout, no duplicate guard), so stop it. Either way, close it in the history.
+    for run in runs.values where run.running {
+      var reason = "中断（アプリが止まっていた）"
+      if let pid = run.pid, isSameProcess(pid: pid, startedAt: run.start) {
+        notifier.debug("orphan \(run.job) pid=\(pid); stopping its group")
+        signalGroup(pid, SIGTERM)
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.killGrace) { signalGroup(pid, SIGKILL) }
+        reason = "前回のアプリから残っていたので停止"
+      }
+      record(Record(event: "end", id: run.id, job: run.job, at: Date().timeIntervalSince1970, status: "failed", reason: reason))
+    }
+  }
+
+  private static func newRunID() -> String {
+    let f = DateFormatter()
+    f.dateFormat = "yyyyMMdd'T'HHmmss"
+    return "\(f.string(from: Date()))-\(UUID().uuidString.prefix(6))"
+  }
+
+  static func lastLine(of path: String) -> String {
     let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
     return text.split(separator: "\n").last.map(String.init) ?? ""
   }

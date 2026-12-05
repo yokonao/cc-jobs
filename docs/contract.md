@@ -19,7 +19,7 @@ The app knows nothing about Claude, prompts or what a job checks. A script knows
 
 ## Registry (app side)
 
-`~/.ccjobs/jobs.json`, written by the app's UI and readable as plain text so it can live in git:
+`~/.ccjobs/jobs.json` (the prototype uses `~/.ccjobs-proto/jobs.json`), written by the app's UI and readable as plain text so it can live in git. Hand edits are picked up within seconds; if the file stops parsing, the app keeps the last good registry and shows the error.
 
 ```json
 {
@@ -40,6 +40,7 @@ The app knows nothing about Claude, prompts or what a job checks. A script knows
 - `schedule` is either `{ "cron": "<5-field cron>" }` (weekday 0 = Sunday) or `{ "every": "36h" }`.
 - `timeout` defaults to `30m` and counts awake time only, so a run frozen by sleep keeps its budget after wake.
 - `name` is the job's identity: history, state dir and notifications key on it. Renaming a job starts it fresh.
+- `path` (top level, optional) sets the jobs' `PATH`. `~` is expanded.
 
 ## Invocation (app → script)
 
@@ -58,7 +59,8 @@ Environment:
 | `CCJOBS_TRIGGER` | `schedule`, `catchup` (first run after missed slots) or `manual` |
 | `CCJOBS_STATE_DIR` | Persistent directory for this job only. The app creates it and never touches its contents. |
 | `CCJOBS_OUTPUT` | File the script may append structured output to (see below) |
-| `PATH` | A fixed PATH from the app's settings, not the login shell's |
+| `PATH` | The registry's `path`, or a default with `~/.local/bin`, mise shims and Homebrew. Not the login shell's. |
+| `HOME`, `USER`, `LOGNAME`, `TMPDIR`, `LANG` | As usual. Nothing else from the app's environment is passed on. |
 
 ## Result (script → app)
 
@@ -97,6 +99,10 @@ On timeout, app quit, or when the app finds a run left by a previous instance, t
 - The environment above, on every run.
 - `$CCJOBS_STATE_DIR` persists across runs, app restarts and app upgrades.
 - No run starts while the Mac is asleep, including maintenance DarkWakes, or within 30 seconds after a full wake.
+
+## Internal to the app
+
+Run history (`history.jsonl`), per-run logs and output files under `runs/`, and the app's own log are the app's business. Scripts must not read or write them, and their format can change without a contract change.
 
 ## Changing the contract
 

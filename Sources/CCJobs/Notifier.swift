@@ -4,7 +4,7 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
   private let center = UNUserNotificationCenter.current()
   var onRerun: ((String) -> Void)?
-  var onOpen: ((String?) -> Void)?
+  var onOpen: ((String?, String?) -> Void)?
   var debugLog: URL?
 
   func debug(_ message: String) {
@@ -66,7 +66,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
       if response.actionIdentifier == "rerun" {
         self.onRerun?(job)
       } else {
-        self.onOpen?(run.isEmpty ? nil : run)
+        self.onOpen?(job.isEmpty ? nil : job, run.isEmpty ? nil : run)
       }
     }
     completionHandler()

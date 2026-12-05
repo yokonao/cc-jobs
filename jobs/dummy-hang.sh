@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
-# Simulates a network call that never returns, with a child process.
+# Contract: ignores SIGTERM on purpose, so the app has to escalate to SIGKILL after the grace period.
+trap 'echo "got SIGTERM, ignoring it"' TERM
 echo "waiting for a response that never comes..."
-sleep 3600
+while true; do sleep 1; done

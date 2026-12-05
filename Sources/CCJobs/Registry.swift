@@ -14,6 +14,7 @@ struct ScheduleSpec: Codable, Equatable, Hashable {
 
 struct JobSpec: Codable, Equatable, Hashable, Identifiable {
   var name: String
+  var title: String?
   var command: String
   var schedule: ScheduleSpec
   var timeout: String?
@@ -21,12 +22,14 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
   var description: String?
 
   var id: String { name }
+  var displayTitle: String { title?.trimmed.isEmpty == false ? title! : name }
 
   static let defaultTimeout: TimeInterval = 30 * 60
 
-  init(name: String, command: String, schedule: ScheduleSpec, timeout: String? = nil, enabled: Bool = true,
-       description: String? = nil) {
+  init(name: String, title: String? = nil, command: String, schedule: ScheduleSpec, timeout: String? = nil,
+       enabled: Bool = true, description: String? = nil) {
     self.name = name
+    self.title = title
     self.command = command
     self.schedule = schedule
     self.timeout = timeout
@@ -37,6 +40,7 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
   init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     name = try c.decode(String.self, forKey: .name)
+    title = try c.decodeIfPresent(String.self, forKey: .title)
     command = try c.decode(String.self, forKey: .command)
     schedule = try c.decode(ScheduleSpec.self, forKey: .schedule)
     timeout = try c.decodeIfPresent(String.self, forKey: .timeout)
@@ -87,7 +91,7 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
   }
 
   var scheduleText: String {
-    if let cron = schedule.cron?.trimmed, !cron.isEmpty { return "cron \(cron)" }
+    if let cron = schedule.cron?.trimmed, !cron.isEmpty { return describeCron(cron) ?? "cron \(cron)" }
     if let every = schedule.every?.trimmed, !every.isEmpty { return "\(every) ごと" }
     return "未設定"
   }
@@ -114,4 +118,28 @@ func parseDuration(_ s: String) -> TimeInterval? {
 
 extension String {
   var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) }
+}
+
+// Common cron shapes in words ("毎時 0・30 分", "毎日 9:00", "毎週日曜 9:00"); nil for anything else.
+func describeCron(_ text: String) -> String? {
+  let f = text.split(whereSeparator: \.isWhitespace).map(String.init)
+  guard f.count == 5, f[2] == "*", f[3] == "*" else { return nil }
+  let (minute, hour, weekday) = (f[0], f[1], f[4])
+  let isList = { (s: String) in s.split(separator: ",").allSatisfy { Int($0) != nil } }
+  if hour == "*", weekday == "*" {
+    if minute == "*" { return "毎分" }
+    if minute.hasPrefix("*/"), let n = Int(minute.dropFirst(2)) { return "\(n) 分ごと" }
+    if isList(minute) { return "毎時 " + minute.split(separator: ",").joined(separator: "・") + " 分" }
+    return nil
+  }
+  guard let h = Int(hour), let m = Int(minute) else { return nil }
+  let time = String(format: "%d:%02d", h, m)
+  let names = ["日", "月", "火", "水", "木", "金", "土", "日"]
+  switch weekday {
+  case "*": return "毎日 \(time)"
+  case "1-5": return "平日 \(time)"
+  default:
+    guard let w = Int(weekday), (0...7).contains(w) else { return nil }
+    return "毎週\(names[w])曜 \(time)"
+  }
 }

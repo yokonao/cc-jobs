@@ -158,7 +158,7 @@ func nextText(_ d: Date?) -> String {
   guard let d else { return "-" }
   if d <= Date() { return "まもなく" }
   let sameDay = Calendar.current.isDateInToday(d)
-  return d.formatted(date: sameDay ? .omitted : .abbreviated, time: .shortened)
+  return sameDay ? d.formatted(date: .omitted, time: .shortened) : d.formatted(.dateTime.month(.defaultDigits).day().hour().minute())
 }
 
 func relativeText(_ d: Date) -> String {
@@ -224,7 +224,8 @@ struct MenuJobRow: View {
     HStack(spacing: 10) {
       RunBadge(run: run)
       VStack(alignment: .leading, spacing: 1) {
-        Text(spec.name).font(.system(size: 13, weight: .medium)).foregroundStyle(spec.enabled ? Theme.ink : Theme.muted)
+        Text(spec.displayTitle).font(.system(size: 13, weight: .medium)).foregroundStyle(spec.enabled ? Theme.ink : Theme.muted)
+          .lineLimit(1)
         Group {
           if !store.problems(spec.name).isEmpty {
             Text("設定に問題がある").foregroundStyle(Theme.clay)
@@ -354,7 +355,8 @@ struct SidebarRow: View {
     HStack(spacing: 10) {
       RunBadge(run: store.latest(spec.name))
       VStack(alignment: .leading, spacing: 1) {
-        Text(spec.name).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundStyle(Theme.ink)
+        Text(spec.displayTitle).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundStyle(Theme.ink)
+          .lineLimit(1)
         Text(hasProblem ? "設定に問題がある" : spec.enabled ? "次 \(nextText(store.nextRun(spec.name)))" : "無効")
           .font(.system(size: 11)).foregroundStyle(hasProblem ? Theme.clay : Theme.muted)
       }
@@ -380,10 +382,13 @@ struct JobDetail: View {
       HStack(alignment: .center, spacing: 12) {
         VStack(alignment: .leading, spacing: 4) {
           HStack(spacing: 10) {
-            Text(spec.name).font(Theme.serif(28)).foregroundStyle(Theme.ink)
+            Text(spec.displayTitle).font(Theme.serif(28)).foregroundStyle(Theme.ink).lineLimit(1)
             StatusPill(run: latest)
           }
-          Text(spec.description ?? "説明なし").font(.system(size: 13)).foregroundStyle(Theme.muted)
+          HStack(spacing: 8) {
+            if spec.title != nil { Chip(text: spec.name) }
+            Text(spec.description ?? "説明なし").font(.system(size: 13)).foregroundStyle(Theme.muted)
+          }
         }
         Spacer()
         Toggle("有効", isOn: Binding(get: { spec.enabled }, set: { store.setEnabled(spec.name, $0) }))
@@ -549,6 +554,7 @@ struct RunDetail: View {
 final class EditorState {
   let originalName: String?
   var name: String
+  var title: String
   var command: String
   var useCron: Bool
   var cron: String
@@ -560,6 +566,7 @@ final class EditorState {
   init(spec: JobSpec?) {
     originalName = spec?.name
     name = spec?.name ?? ""
+    title = spec?.title ?? ""
     command = spec?.command ?? ""
     useCron = spec?.schedule.every == nil
     cron = spec?.schedule.cron ?? ""
@@ -570,7 +577,7 @@ final class EditorState {
   }
 
   var spec: JobSpec {
-    JobSpec(name: name.trimmed, command: command.trimmed,
+    JobSpec(name: name.trimmed, title: title.trimmed.isEmpty ? nil : title.trimmed, command: command.trimmed,
             schedule: useCron ? ScheduleSpec(cron: cron.trimmed) : ScheduleSpec(every: every.trimmed),
             timeout: timeout.trimmed.isEmpty ? nil : timeout.trimmed, enabled: enabled,
             description: description.trimmed.isEmpty ? nil : description.trimmed)
@@ -587,12 +594,15 @@ struct EditorView: View {
     let problems = spec.problems(among: store.jobs.filter { $0.name != editor.originalName })
     VStack(alignment: .leading, spacing: 16) {
       VStack(alignment: .leading, spacing: 4) {
-        Text(editor.originalName == nil ? "ジョブを追加" : editor.originalName!).font(Theme.serif(24)).foregroundStyle(Theme.ink)
+        Text(editor.originalName == nil ? "ジョブを追加" : spec.displayTitle).font(Theme.serif(24)).foregroundStyle(Theme.ink)
         Text("いつ・どう動かすかをここで決める。何をするかはスクリプトに書く。")
           .font(.system(size: 12)).foregroundStyle(Theme.muted)
       }
       VStack(alignment: .leading, spacing: 12) {
-        Field(label: "名前") { TextField("", text: $editor.name, prompt: Text("check-something")) }
+        Field(label: "表示名") { TextField("", text: $editor.title, prompt: Text("何かの確認")) }
+        Field(label: "ID（履歴と状態ディレクトリの名前。変えると別のジョブになる）") {
+          TextField("", text: $editor.name, prompt: Text("check-something")).font(Theme.mono)
+        }
         Field(label: "コマンド") {
           HStack {
             TextField("", text: $editor.command, prompt: Text("~/.ccjobs/jobs/check-something.sh"))
@@ -634,7 +644,7 @@ struct EditorView: View {
         if let original = editor.originalName {
           Button("削除") {
             let alert = NSAlert()
-            alert.messageText = "\(original) を削除する？"
+            alert.messageText = "\(spec.displayTitle) を削除する？"
             alert.informativeText = "登録簿から消える。スクリプト、状態、履歴は残る。"
             alert.addButton(withTitle: "削除")
             alert.addButton(withTitle: "キャンセル")

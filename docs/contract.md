@@ -19,7 +19,7 @@ The app knows nothing about Claude, prompts or what a job checks. A script knows
 
 ## Registry (app side)
 
-`~/.ccjobs/jobs.json` (the prototype uses `~/.ccjobs-proto/jobs.json`), written by the app's UI and readable as plain text so it can live in git. Hand edits are picked up within seconds; if the file stops parsing, the app keeps the last good registry and shows the error.
+`~/.ccjobs/jobs.json`, written by the app's UI and readable as plain text so it can live in git. If it is a symlink (e.g. into a dotfiles repo), the app writes the file it points to and keeps the link. Hand edits are picked up within seconds; if the file stops parsing, the app keeps the last good registry and shows the error.
 
 ```json
 {
@@ -40,6 +40,7 @@ The app knows nothing about Claude, prompts or what a job checks. A script knows
 - `schedule` is either `{ "cron": "<5-field cron>" }` (weekday 0 = Sunday) or `{ "every": "36h" }`.
 - `timeout` defaults to `30m` and counts awake time only, so a run frozen by sleep keeps its budget after wake.
 - `name` is the job's identity: history, state dir and notifications key on it. Renaming a job starts it fresh.
+- `title` (optional) is the human-readable name shown in the UI and notifications. Changing it changes nothing else.
 - `path` (top level, optional) sets the jobs' `PATH`. `~` is expanded.
 
 ## Invocation (app → script)

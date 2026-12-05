@@ -83,11 +83,15 @@ final class Store {
   @ObservationIgnored private var timer: Timer?
   @ObservationIgnored private var activity: NSObjectProtocol?
 
-  init(root: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ccjobs-proto")) {
+  // `defaults write com.yokonao.ccjobs-proto root <path>` points the app at another directory, e.g. for trying it out.
+  init(root: URL = URL(fileURLWithPath: ((UserDefaults.standard.string(forKey: "root") ?? "~/.ccjobs") as NSString).expandingTildeInPath)) {
     self.root = root
   }
 
   var registryFile: URL { root.appending(path: "jobs.json") }
+  // jobs.json may be a symlink into a dotfiles repo; read, watch and write the file it points to, so an atomic
+  // save does not replace the link with a plain file.
+  private var registryTarget: URL { registryFile.resolvingSymlinksInPath() }
   private var historyFile: URL { root.appending(path: "history.jsonl") }
   var jobs: [JobSpec] { registry.jobs }
 
@@ -163,12 +167,12 @@ final class Store {
   }
 
   private func registryFileChanged() -> Bool {
-    let m = (try? FileManager.default.attributesOfItem(atPath: registryFile.path))?[.modificationDate] as? Date
+    let m = (try? FileManager.default.attributesOfItem(atPath: registryTarget.path))?[.modificationDate] as? Date
     return m != registryModified
   }
 
   private func loadRegistry() {
-    registryModified = (try? FileManager.default.attributesOfItem(atPath: registryFile.path))?[.modificationDate] as? Date
+    registryModified = (try? FileManager.default.attributesOfItem(atPath: registryTarget.path))?[.modificationDate] as? Date
     guard let data = try? Data(contentsOf: registryFile) else {
       registryError = "\(registryFile.path) がない。ジョブを追加すると作られる"
       return
@@ -210,10 +214,10 @@ final class Store {
     let enc = JSONEncoder()
     enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
     do {
-      try enc.encode(r).write(to: registryFile, options: .atomic)
+      try enc.encode(r).write(to: registryTarget, options: .atomic)
       registry = r
       registryError = nil
-      registryModified = (try? FileManager.default.attributesOfItem(atPath: registryFile.path))?[.modificationDate] as? Date
+      registryModified = (try? FileManager.default.attributesOfItem(atPath: registryTarget.path))?[.modificationDate] as? Date
     } catch {
       registryError = "jobs.json を書けない: \(error.localizedDescription)"
     }
@@ -331,10 +335,10 @@ final class Store {
     guard let run = runs[a.runID] else { return }
     if run.failed {
       let what = run.reason ?? "exit \(code)"
-      notifier.post(job: job, runID: run.id, title: "✗ \(job) 失敗（\(what)）",
+      notifier.post(job: job, runID: run.id, title: "✗ \(spec(job)?.displayTitle ?? job) 失敗（\(what)）",
                     body: run.summary ?? Self.lastLine(of: run.log))
     } else if run.status == .ok, previous?.failed == true {
-      notifier.post(job: job, runID: run.id, title: "✓ \(job) 復旧", body: run.summary ?? "")
+      notifier.post(job: job, runID: run.id, title: "✓ \(spec(job)?.displayTitle ?? job) 復旧", body: run.summary ?? "")
     }
   }
 

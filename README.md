@@ -5,15 +5,21 @@ A menu bar app that runs ccjobs: it owns the job registry and the schedule, star
 ## Try it
 
 ```
-./scripts/install.sh       # dummy job scripts and a registry under ~/.ccjobs-proto
 ./scripts/install-app.sh   # build, install to ~/Applications and start
+```
+
+The app reads `~/.ccjobs`. To try it with dummy jobs instead:
+
+```
+./scripts/install.sh       # dummy job scripts and a registry under ~/.ccjobs-proto
+defaults write com.yokonao.ccjobs-proto root ~/.ccjobs-proto
 ```
 
 Each dummy job exercises one part of the contract: exit 0 (`dummy-ok`), failure with a summary (`dummy-flaky`), skip with exit 75 (`dummy-skip`, `dummy-network`), state and session output (`dummy-dedup`), and the timeout with SIGKILL escalation (`dummy-hang`).
 
 Jobs are added and edited in the app window. `jobs.json` can also be edited by hand.
 
-Clean up by quitting the app, deleting `~/Applications/CCJobs.app`, and `rm -rf ~/.ccjobs-proto`.
+Go back with `defaults delete com.yokonao.ccjobs-proto root`. Clean up the dummy jobs with `rm -rf ~/.ccjobs-proto`.
 
 ## Notes
 

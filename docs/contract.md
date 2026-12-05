@@ -1,0 +1,103 @@
+# App ↔ job script contract (v1)
+
+The app owns **when and how** a job runs. A job script owns **what** it does. They meet only at the interface below: environment variables in, an exit code and an optional output file out, and signals for stopping. Neither side relies on anything else about the other.
+
+## Split of responsibilities
+
+| Concern | Owner |
+|---|---|
+| Job registry: name, script path, schedule, timeout, enabled, description | App |
+| Deciding when to run: schedule, catching up missed runs, pausing through sleep | App |
+| At most one run per job at a time | App |
+| Stopping a run: timeout, app quit, orphans from a crashed app | App |
+| Run history, per-run logs, notifications, UI | App |
+| What to check and what to hand off (Claude sessions, prompts, APIs) | Script |
+| Deduplication and any other job state | Script, in `$CCJOBS_STATE_DIR` |
+| Deciding a precondition is not met (offline, nothing to do) | Script |
+
+The app knows nothing about Claude, prompts or what a job checks. A script knows nothing about schedules, other jobs or the app's files.
+
+## Registry (app side)
+
+`~/.ccjobs/jobs.json`, written by the app's UI and readable as plain text so it can live in git:
+
+```json
+{
+  "version": 1,
+  "jobs": [
+    {
+      "name": "process-kakeibo-inbox",
+      "command": "~/.ccjobs/jobs/process-kakeibo-inbox.sh",
+      "schedule": { "cron": "0,15,30,45 * * * *" },
+      "timeout": "10m",
+      "enabled": true,
+      "description": "Journal items sent to the kakeibo inbox"
+    }
+  ]
+}
+```
+
+- `schedule` is either `{ "cron": "<5-field cron>" }` (weekday 0 = Sunday) or `{ "every": "36h" }`.
+- `timeout` defaults to `30m` and counts awake time only, so a run frozen by sleep keeps its budget after wake.
+- `name` is the job's identity: history, state dir and notifications key on it. Renaming a job starts it fresh.
+
+## Invocation (app → script)
+
+- `argv` is the command alone, with no arguments. stdin is `/dev/null`.
+- The working directory is `$CCJOBS_STATE_DIR`.
+- The script runs in its own process group.
+- stdout and stderr both go to the run's log. They are for humans: the app never parses them.
+
+Environment:
+
+| Variable | Meaning |
+|---|---|
+| `CCJOBS_CONTRACT` | Contract version, `1` |
+| `CCJOBS_JOB` | Job name |
+| `CCJOBS_RUN_ID` | Unique id of this run |
+| `CCJOBS_TRIGGER` | `schedule`, `catchup` (first run after missed slots) or `manual` |
+| `CCJOBS_STATE_DIR` | Persistent directory for this job only. The app creates it and never touches its contents. |
+| `CCJOBS_OUTPUT` | File the script may append structured output to (see below) |
+| `PATH` | A fixed PATH from the app's settings, not the login shell's |
+
+## Result (script → app)
+
+Exit code:
+
+| Code | Meaning | App behaviour |
+|---|---|---|
+| `0` | Done, including "nothing to do" | Recorded as success |
+| `75` (`EX_TEMPFAIL`) | Skipped: a precondition is not met, e.g. offline | Recorded as skipped. No notification, and it does not end a failure streak. |
+| anything else | Failed | Recorded as failure and notified |
+
+Optional structured output: one JSON object per line appended to `$CCJOBS_OUTPUT`. The app ignores unknown `type`s and malformed lines, so new types can be added without breaking either side.
+
+```json
+{"type": "session", "id": "<claude session id>", "name": "dmarcheck"}
+{"type": "summary", "text": "2 new DMARC failures handed off"}
+```
+
+- `session`: the app links the run to that session in the UI.
+- `summary`: shown in the run list and in failure notifications instead of the log's last line.
+
+## Stopping
+
+On timeout, app quit, or when the app finds a run left by a previous instance, the app sends `SIGTERM` to the script's process group. Ten seconds later it sends `SIGKILL`. A stopped run is recorded as failed.
+
+## What a script must guarantee
+
+- **Safe to rerun.** The app does not retry a failed run; the next scheduled run is the retry. After missed slots it runs once, not once per slot. A script must not assume every slot runs.
+- **Safe to stop at any point.** Write state only after the side effect it records has succeeded, and write it atomically (temp file + rename).
+- **Self-contained state.** Keep state in `$CCJOBS_STATE_DIR`. Do not read or write another job's state.
+- **Runs without the app.** Running the script by hand with the variables above set must behave the same as under the app.
+
+## What the app guarantees
+
+- At most one run of a job at a time. Different jobs may run at the same time.
+- The environment above, on every run.
+- `$CCJOBS_STATE_DIR` persists across runs, app restarts and app upgrades.
+- No run starts while the Mac is asleep, including maintenance DarkWakes, or within 30 seconds after a full wake.
+
+## Changing the contract
+
+Additive changes (a new variable, a new output `type`) keep the version. Anything that changes the meaning of an existing item bumps `CCJOBS_CONTRACT`, and the app keeps supporting the previous version until every script has moved.

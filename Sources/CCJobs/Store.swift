@@ -8,6 +8,8 @@ enum RunStatus: String { case running, ok, skipped, failed }
 struct RunSession: Equatable {
   let id: String
   let name: String?
+  // The run's work goes on in this session (a person may need to look), not just that the session took part.
+  var handoff = false
 }
 
 struct Run: Identifiable {
@@ -29,6 +31,7 @@ struct Run: Identifiable {
   var running: Bool { status == .running }
   // Runs that only show the job is alive: nothing done, or skipped. The UI folds them together.
   var quiet: Bool { noop || status == .skipped }
+  var handedOff: Bool { status == .ok && session?.handoff == true }
   var failed: Bool { status == .failed }
   var duration: TimeInterval? { end.map { $0.timeIntervalSince(start) } }
 }
@@ -48,6 +51,7 @@ private struct Record: Codable {
   var summary: String?
   var session_id: String?
   var session_name: String?
+  var session_handoff: Bool?
   var noop: Bool?
 }
 
@@ -340,6 +344,7 @@ final class Store {
     if rec.status == "ok", output.noop { rec.noop = true }
     rec.session_id = output.session?.id
     rec.session_name = output.session?.name
+    rec.session_handoff = output.session?.handoff == true ? true : nil
 
     let previous = lastFinished(job)
     record(rec)
@@ -366,7 +371,10 @@ final class Store {
       case "summary": summary = (obj["text"] as? String) ?? summary
       case "noop": noop = true
       case "session":
-        if let id = obj["id"] as? String { session = RunSession(id: id, name: obj["name"] as? String) }
+        // The last session wins, except that a hand-off is not overwritten by a later plain mention.
+        guard let id = obj["id"] as? String else { break }
+        let s = RunSession(id: id, name: obj["name"] as? String, handoff: obj["handoff"] as? Bool ?? false)
+        if s.handoff || session?.handoff != true { session = s }
       default: break
       }
     }
@@ -432,7 +440,7 @@ final class Store {
       run.status = RunStatus(rawValue: r.status ?? "") ?? ((r.exit ?? 1) == 0 ? .ok : .failed)
       run.reason = r.reason
       run.summary = r.summary
-      run.session = r.session_id.map { RunSession(id: $0, name: r.session_name) }
+      run.session = r.session_id.map { RunSession(id: $0, name: r.session_name, handoff: r.session_handoff ?? false) }
       run.noop = r.noop ?? false
       runs[r.id] = run
     default:

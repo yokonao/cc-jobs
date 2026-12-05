@@ -73,7 +73,9 @@ struct StatusPill: View {
     let (text, color): (String, Color) = {
       switch run?.status {
       case .running: return ("実行中", Theme.clay)
-      case .ok: return run?.noop == true ? ("何もなし", Theme.muted) : ("成功", Theme.ok)
+      case .ok:
+        if run?.handedOff == true { return ("引き継ぎ", Theme.clay) }
+        return run?.noop == true ? ("何もなし", Theme.muted) : ("成功", Theme.ok)
       case .skipped: return ("スキップ", Theme.muted)
       case .failed: return ("失敗", Theme.fail)
       case nil: return ("未実行", Theme.muted)

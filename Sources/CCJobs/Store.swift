@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import ServiceManagement
 
 struct Run: Identifiable {
   let id: String
@@ -9,9 +10,11 @@ struct Run: Identifiable {
   let log: String
   var end: Date?
   var exit: Int?
+  // Started before this app launch and never ended: the app quit or crashed mid-run.
+  var interrupted = false
 
-  var running: Bool { end == nil }
-  var failed: Bool { (exit ?? 0) != 0 }
+  var running: Bool { end == nil && !interrupted }
+  var failed: Bool { interrupted || (exit ?? 0) != 0 }
   var duration: TimeInterval? { end.map { $0.timeIntervalSince(start) } }
 }
 
@@ -30,34 +33,59 @@ enum Overall { case ok, running, failed }
 final class Store {
   let root: URL
   private(set) var runs: [String: Run] = [:]
-  private(set) var jobs: [String] = []
+  private(set) var configs: [JobConfig] = []
+  private(set) var configError: String?
   private(set) var notificationsAllowed = true
-  // Bumped on every poll while something runs, so open log views re-read their file.
+  private(set) var loginItemEnabled = SMAppService.mainApp.status == .enabled
+  // Bumped on every poll, so relative times and open log views refresh.
   private(set) var tick = 0
   @ObservationIgnored var onOpenRun: ((Run.ID?) -> Void)?
   @ObservationIgnored let notifier = Notifier()
+  @ObservationIgnored private let launchedAt = Date()
+  @ObservationIgnored private var active: [String: Process] = [:]  // job name -> process
+  @ObservationIgnored private var holdUntil = Date.distantPast
   @ObservationIgnored private var offset: UInt64 = 0
   @ObservationIgnored private var pending = Data()
   @ObservationIgnored private var timer: Timer?
+  @ObservationIgnored private var activity: NSObjectProtocol?
 
   init(root: URL = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".ccjobs-proto")) {
     self.root = root
   }
 
   var history: URL { root.appending(path: "history.jsonl") }
+  var configFile: URL { root.appending(path: "jobs.json") }
+  var jobs: [String] { configs.map(\.name) }
 
   func start() {
     notifier.onRerun = { [weak self] job in self?.runNow(job) }
     notifier.onOpen = { [weak self] id in self?.onOpenRun?(id) }
     notifier.debugLog = root.appending(path: "app.log")
     notifier.setup()
-    poll(notify: false)
-    timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
-      self?.poll(notify: true)
+
+    // Without this, App Nap throttles the timer of a menu bar app that has no visible window.
+    activity = ProcessInfo.processInfo.beginActivity(
+      options: [.userInitiatedAllowingIdleSystemSleep], reason: "ccjobs scheduler")
+
+    // The network is often not back right after wake; jobs started then fail for nothing.
+    NSWorkspace.shared.notificationCenter.addObserver(
+      forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
+    ) { [weak self] _ in
+      self?.holdUntil = Date().addingTimeInterval(30)
+      self?.notifier.debug("woke; holding the schedule for 30s")
     }
+
+    poll(notify: false)
+    timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+      self?.poll(notify: true)
+      self?.runDueJobs()
+    }
+    runDueJobs()
   }
 
   var sortedRuns: [Run] { runs.values.sorted { $0.start > $1.start } }
+
+  func config(_ job: String) -> JobConfig? { configs.first { $0.name == job } }
 
   func latest(_ job: String) -> Run? {
     runs.values.filter { $0.job == job }.max { $0.start < $1.start }
@@ -68,32 +96,83 @@ final class Store {
     runs.values.filter { $0.job == job && !$0.running }.max { $0.start < $1.start }
   }
 
+  func isActive(_ job: String) -> Bool { active[job] != nil }
+
+  func nextRun(_ job: String) -> Date? {
+    config(job)?.nextRun(lastStart: latest(job)?.start, since: launchedAt)
+  }
+
   var overall: Overall {
     if jobs.contains(where: { lastFinished($0)?.failed == true }) { return .failed }
-    if runs.values.contains(where: \.running) { return .running }
+    if !active.isEmpty { return .running }
     return .ok
   }
 
   func runNow(_ job: String) {
+    guard active[job] == nil else { return }
+    let stamp = Date().formatted(.verbatim("\(year: .defaultDigits)\(month: .twoDigits)\(day: .twoDigits)T\(hour: .twoDigits(clock: .twentyFourHour, hourCycle: .zeroBased))\(minute: .twoDigits)\(second: .twoDigits)", timeZone: .current, calendar: .current))
+    let id = "\(stamp)-\(UUID().uuidString.prefix(6))"
     let p = Process()
     p.executableURL = root.appending(path: "bin/ccjobs-run")
     p.arguments = [job]
-    p.environment = ProcessInfo.processInfo.environment.merging(["CCJOBS_ROOT": root.path]) { $1 }
-    try? p.run()
+    p.environment = ProcessInfo.processInfo.environment.merging(["CCJOBS_ROOT": root.path, "CCJOBS_RUN_ID": id]) { $1 }
+    p.terminationHandler = { [weak self] _ in
+      DispatchQueue.main.async {
+        self?.active[job] = nil
+        self?.poll(notify: true)
+      }
+    }
+    do {
+      try p.run()
+      active[job] = p
+      tick += 1
+    } catch {
+      notifier.debug("failed to start \(job): \(error)")
+    }
   }
 
-  private func reloadJobs() {
-    let files = (try? FileManager.default.contentsOfDirectory(atPath: root.appending(path: "jobs").path)) ?? []
-    let names = files.filter { $0.hasSuffix(".sh") }.map { String($0.dropLast(3)) }.sorted()
-    if names != jobs { jobs = names }
+  func setLoginItem(_ on: Bool) {
+    do {
+      if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+    } catch {
+      notifier.debug("login item \(on ? "register" : "unregister") failed: \(error)")
+    }
+    loginItemEnabled = SMAppService.mainApp.status == .enabled
+    notifier.debug("login item status=\(SMAppService.mainApp.status.rawValue)")
+  }
+
+  private func runDueJobs() {
+    let now = Date()
+    guard now >= holdUntil else { return }
+    for job in jobs where active[job] == nil {
+      if let next = nextRun(job), next <= now {
+        notifier.debug("scheduled run \(job) (due \(next))")
+        runNow(job)
+      }
+    }
+  }
+
+  private func reloadConfig() {
+    guard let data = try? Data(contentsOf: configFile) else {
+      configError = "\(configFile.path) がない"
+      return
+    }
+    do {
+      let parsed = try JSONDecoder().decode(JobsFile.self, from: data).jobs
+      if parsed != configs { configs = parsed }
+      if configError != nil { configError = nil }
+    } catch {
+      // Keep the last good config so a typo does not stop every job.
+      configError = "jobs.json を読めない: \(error.localizedDescription)"
+    }
   }
 
   private func poll(notify: Bool) {
-    reloadJobs()
+    reloadConfig()
     notifier.checkAllowed { [weak self] allowed in
       if self?.notificationsAllowed != allowed { self?.notificationsAllowed = allowed }
     }
-    if runs.values.contains(where: \.running) { tick += 1 }
+    tick += 1
     guard let h = try? FileHandle(forReadingFrom: history) else { return }
     defer { try? h.close() }
     let size = (try? h.seekToEnd()) ?? 0
@@ -118,12 +197,13 @@ final class Store {
     let at = Date(timeIntervalSince1970: r.at)
     switch r.event {
     case "start":
-      runs[r.id] = Run(id: r.id, job: r.job, start: at, log: r.log ?? "")
+      runs[r.id] = Run(id: r.id, job: r.job, start: at, log: r.log ?? "", interrupted: at < launchedAt)
     case "end":
       let previous = lastFinished(r.job)
       guard var run = runs[r.id] else { return }
       run.end = at
       run.exit = r.exit
+      run.interrupted = false
       runs[r.id] = run
       guard notify else { return }
       if run.failed {

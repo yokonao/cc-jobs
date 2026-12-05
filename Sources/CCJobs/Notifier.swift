@@ -7,7 +7,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
   var onOpen: ((String?) -> Void)?
   var debugLog: URL?
 
-  private func debug(_ message: String) {
+  func debug(_ message: String) {
     guard let debugLog, let data = "\(Date()) \(message)\n".data(using: .utf8) else { return }
     if let h = try? FileHandle(forWritingTo: debugLog) {
       h.seekToEndOfFile(); h.write(data); try? h.close()

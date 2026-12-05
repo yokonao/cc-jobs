@@ -5,7 +5,7 @@ set -uo pipefail
 job=$1
 root=${CCJOBS_ROOT:-$HOME/.ccjobs-proto}
 hist="$root/history.jsonl"
-id="$(date +%Y%m%dT%H%M%S)-$$"
+id=${CCJOBS_RUN_ID:-"$(date +%Y%m%dT%H%M%S)-$$"}
 log="$root/logs/$job/$id.log"
 mkdir -p "$(dirname "$log")"
 

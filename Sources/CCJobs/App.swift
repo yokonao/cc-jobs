@@ -11,6 +11,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     store.start()
   }
 
+  func applicationWillTerminate(_ notification: Notification) { store.terminateAll() }
+
   // Managed through AppKit rather than a SwiftUI Window scene so notification clicks can open it.
   func showHistory(select id: Run.ID? = nil) {
     if let id { selection.id = id }

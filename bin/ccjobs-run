@@ -11,8 +11,15 @@ mkdir -p "$(dirname "$log")"
 
 now() { perl -MTime::HiRes=time -e 'printf "%.3f", time'; }
 
-printf '{"event":"start","id":"%s","job":"%s","at":%s,"log":"%s"}\n' "$id" "$job" "$(now)" "$log" >>"$hist"
-"$root/jobs/$job.sh" >"$log" 2>&1
+printf '{"event":"start","id":"%s","job":"%s","at":%s,"log":"%s","pid":%d}\n' "$id" "$job" "$(now)" "$log" "$$" >>"$hist"
+# Job control puts the job in its own process group, so SIGTERM from the app (timeout, quit) stops its children too.
+set -m
+"$root/jobs/$job.sh" >"$log" 2>&1 &
+pid=$!
+trap 'echo "ccjobs: terminated by the app (timeout or quit)" >>"$log"; kill -TERM -- "-$pid" 2>/dev/null' TERM
+wait "$pid"
 code=$?
+# wait returns early when the trap fires; wait again for the job's own exit status.
+if kill -0 "$pid" 2>/dev/null; then wait "$pid"; code=$?; fi
 printf '{"event":"end","id":"%s","job":"%s","at":%s,"exit":%d}\n' "$id" "$job" "$(now)" "$code" >>"$hist"
 exit "$code"

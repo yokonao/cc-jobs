@@ -6,6 +6,9 @@ struct JobConfig: Decodable, Equatable {
   let name: String
   let every: Double?
   let calendar: [String: Int]?
+  let timeout: Double?
+
+  static let defaultTimeout: TimeInterval = 30 * 60
 
   enum Schedule { case every(TimeInterval), calendar(DateComponents), none }
 

@@ -8,6 +8,7 @@ struct Run: Identifiable {
   let job: String
   let start: Date
   let log: String
+  var pid: Int32?
   var end: Date?
   var exit: Int?
   // Started before this app launch and never ended: the app quit or crashed mid-run.
@@ -25,6 +26,7 @@ private struct Record: Decodable {
   let at: Double
   let log: String?
   let exit: Int?
+  let pid: Int32?
 }
 
 enum Overall { case ok, running, failed }
@@ -43,6 +45,8 @@ final class Store {
   @ObservationIgnored let notifier = Notifier()
   @ObservationIgnored private let launchedAt = Date()
   @ObservationIgnored private var active: [String: Process] = [:]  // job name -> process
+  // systemUptime does not advance during sleep, so a run frozen by sleep keeps its full budget after wake.
+  @ObservationIgnored private var startedAt: [String: TimeInterval] = [:]
   @ObservationIgnored private var holdUntil = Date.distantPast
   @ObservationIgnored private var offset: UInt64 = 0
   @ObservationIgnored private var pending = Data()
@@ -83,6 +87,7 @@ final class Store {
     }
 
     poll(notify: false)
+    reapOrphans()
     timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
       self?.poll(notify: true)
       self?.runDueJobs()
@@ -126,12 +131,14 @@ final class Store {
     p.terminationHandler = { [weak self] _ in
       DispatchQueue.main.async {
         self?.active[job] = nil
+        self?.startedAt[job] = nil
         self?.poll(notify: true)
       }
     }
     do {
       try p.run()
       active[job] = p
+      startedAt[job] = ProcessInfo.processInfo.systemUptime
       tick += 1
     } catch {
       notifier.debug("failed to start \(job): \(error)")
@@ -148,7 +155,43 @@ final class Store {
     notifier.debug("login item status=\(SMAppService.mainApp.status.rawValue)")
   }
 
+  private func killOverdueJobs() {
+    let uptime = ProcessInfo.processInfo.systemUptime
+    for (job, p) in active {
+      let limit = config(job)?.timeout ?? JobConfig.defaultTimeout
+      if let started = startedAt[job], uptime - started > limit, p.isRunning {
+        notifier.debug("timeout \(job) after \(Int(limit))s awake; terminating")
+        p.terminate()
+      }
+    }
+  }
+
+  // Runs left by a previous app instance are not supervised (no timeout, no duplicate guard), so stop them.
+  private func reapOrphans() {
+    for run in runs.values where run.interrupted {
+      guard let pid = run.pid, kill(pid, 0) == 0, commandLine(of: pid).contains("ccjobs-run \(run.job)") else { continue }
+      notifier.debug("orphan \(run.job) pid=\(pid) from a previous launch; terminating")
+      kill(pid, SIGTERM)
+    }
+  }
+
+  func terminateAll() {
+    for p in active.values where p.isRunning { p.terminate() }
+  }
+
+  private func commandLine(of pid: Int32) -> String {
+    let p = Process()
+    let out = Pipe()
+    p.executableURL = URL(fileURLWithPath: "/bin/ps")
+    p.arguments = ["-o", "command=", "-p", String(pid)]
+    p.standardOutput = out
+    guard (try? p.run()) != nil else { return "" }
+    p.waitUntilExit()
+    return String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+  }
+
   private func runDueJobs() {
+    killOverdueJobs()
     let now = Date()
     guard now >= holdUntil else { return }
     for job in jobs where active[job] == nil {
@@ -204,7 +247,7 @@ final class Store {
     let at = Date(timeIntervalSince1970: r.at)
     switch r.event {
     case "start":
-      runs[r.id] = Run(id: r.id, job: r.job, start: at, log: r.log ?? "", interrupted: at < launchedAt)
+      runs[r.id] = Run(id: r.id, job: r.job, start: at, log: r.log ?? "", pid: r.pid, interrupted: at < launchedAt)
     case "end":
       let previous = lastFinished(r.job)
       guard var run = runs[r.id] else { return }

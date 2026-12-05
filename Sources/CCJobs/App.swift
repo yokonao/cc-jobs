@@ -129,7 +129,9 @@ struct RunBadge: View {
       switch run?.status {
       case .running: ProgressView().controlSize(.small).tint(Theme.clay)
       case .ok:
-        if run?.noop == true {
+        if run?.handedOff == true {
+          Image(systemName: "arrowshape.turn.up.right.circle.fill").foregroundStyle(Theme.clay)
+        } else if run?.noop == true {
           Image(systemName: "checkmark.circle").foregroundStyle(Theme.muted)
         } else {
           Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
@@ -152,7 +154,7 @@ func formatDuration(_ d: TimeInterval?) -> String {
 func runResultText(_ r: Run) -> String {
   switch r.status {
   case .running: return "実行中"
-  case .ok: return r.summary ?? (r.noop ? "何もなし" : "成功")
+  case .ok: return r.summary ?? (r.handedOff ? "セッションに引き継いだ" : r.noop ? "何もなし" : "成功")
   case .skipped: return r.summary ?? "スキップ"
   case .failed: return r.reason ?? r.summary ?? "exit \(r.exit.map(String.init) ?? "?")"
   }
@@ -241,6 +243,7 @@ struct MenuJobRow: View {
             Text("\(relativeText(run.start))・\(runResultText(run))")
           } else if let acted = store.lastActed(spec.name) {
             Text("\(relativeText(acted.start))・\(runResultText(acted))")
+              .foregroundStyle(acted.handedOff ? Theme.clay : Theme.muted)
           } else if let run {
             Text("動きなし（確認 \(relativeText(run.start))）")
           } else {
@@ -573,7 +576,8 @@ struct RunRow: View {
       Text(run.start.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute().second()))
         .font(.system(size: 12).monospacedDigit()).foregroundStyle(Theme.ink)
       Chip(text: triggerText[run.trigger] ?? run.trigger)
-      Text(runResultText(run)).font(.system(size: 12)).foregroundStyle(run.failed ? Theme.fail : Theme.muted).lineLimit(1)
+      Text(runResultText(run)).font(.system(size: 12))
+        .foregroundStyle(run.failed ? Theme.fail : run.handedOff ? Theme.clay : Theme.muted).lineLimit(1)
       Spacer()
       Text(run.running ? "" : formatDuration(run.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.muted)
     }
@@ -606,7 +610,8 @@ struct RunDetail: View {
         HStack(spacing: 8) {
           Image(systemName: "bubble.left.and.text.bubble.right.fill").foregroundStyle(Theme.clay)
           VStack(alignment: .leading, spacing: 1) {
-            Text(s.name ?? "Claude セッション").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink)
+            Text((s.handoff ? "引き継ぎ先: " : "関わったセッション: ") + (s.name ?? "Claude セッション"))
+              .font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.ink)
             Text(s.id).font(.system(size: 11, design: .monospaced)).foregroundStyle(Theme.muted).textSelection(.enabled)
           }
           Spacer()

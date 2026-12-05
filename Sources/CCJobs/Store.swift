@@ -31,6 +31,7 @@ final class Store {
   let root: URL
   private(set) var runs: [String: Run] = [:]
   private(set) var jobs: [String] = []
+  private(set) var notificationsAllowed = true
   @ObservationIgnored let notifier = Notifier()
   @ObservationIgnored private var offset: UInt64 = 0
   @ObservationIgnored private var pending = Data()
@@ -44,6 +45,7 @@ final class Store {
 
   func start() {
     notifier.onRerun = { [weak self] job in self?.runNow(job) }
+    notifier.debugLog = root.appending(path: "app.log")
     notifier.setup()
     poll(notify: false)
     timer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
@@ -84,6 +86,9 @@ final class Store {
 
   private func poll(notify: Bool) {
     reloadJobs()
+    notifier.checkAllowed { [weak self] allowed in
+      if self?.notificationsAllowed != allowed { self?.notificationsAllowed = allowed }
+    }
     guard let h = try? FileHandle(forReadingFrom: history) else { return }
     defer { try? h.close() }
     let size = (try? h.seekToEnd()) ?? 0

@@ -4,6 +4,16 @@ import UserNotifications
 final class Notifier: NSObject, UNUserNotificationCenterDelegate {
   private let center = UNUserNotificationCenter.current()
   var onRerun: ((String) -> Void)?
+  var debugLog: URL?
+
+  private func debug(_ message: String) {
+    guard let debugLog, let data = "\(Date()) \(message)\n".data(using: .utf8) else { return }
+    if let h = try? FileHandle(forWritingTo: debugLog) {
+      h.seekToEndOfFile(); h.write(data); try? h.close()
+    } else {
+      try? data.write(to: debugLog)
+    }
+  }
 
   func setup() {
     center.delegate = self
@@ -13,7 +23,17 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
       UNNotificationCategory(identifier: "run", actions: [open, rerun], intentIdentifiers: [])
     ])
     center.requestAuthorization(options: [.alert, .sound]) { granted, error in
-      NSLog("ccjobs: notification authorization granted=\(granted) error=\(String(describing: error))")
+      self.debug("authorization granted=\(granted) error=\(String(describing: error))")
+      self.center.getNotificationSettings { settings in
+        self.debug("settings auth=\(settings.authorizationStatus.rawValue) alert=\(settings.alertSetting.rawValue) style=\(settings.alertStyle.rawValue)")
+      }
+    }
+  }
+
+  func checkAllowed(_ done: @escaping (Bool) -> Void) {
+    center.getNotificationSettings { settings in
+      let allowed = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+      DispatchQueue.main.async { done(allowed) }
     }
   }
 
@@ -26,7 +46,9 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     c.threadIdentifier = job
     c.userInfo = ["job": job, "log": log]
     // One identifier per job: a new result replaces the previous notification instead of piling up.
-    center.add(UNNotificationRequest(identifier: "ccjobs.\(job)", content: c, trigger: nil))
+    center.add(UNNotificationRequest(identifier: "ccjobs.\(job)", content: c, trigger: nil)) { error in
+      self.debug("post \(job): \(title) error=\(String(describing: error))")
+    }
   }
 
   func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,

@@ -61,6 +61,16 @@ struct MenuContent: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("ccjobs").font(.headline)
+      if !store.notificationsAllowed {
+        HStack {
+          Image(systemName: "bell.slash.fill").foregroundStyle(.orange)
+          Text("通知がオフ。失敗しても知らせられない").font(.caption)
+          Spacer()
+          Button("設定を開く") {
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension")!)
+          }
+        }
+      }
       if store.jobs.isEmpty {
         Text("\(store.root.path)/jobs にジョブがない").foregroundStyle(.secondary)
       }
@@ -74,6 +84,9 @@ struct MenuContent: View {
           openWindow(id: "history")
         }
         Button("フォルダ") { NSWorkspace.shared.open(store.root) }
+        Button("テスト通知") {
+          store.notifier.post(job: "test", title: "ccjobs test", body: "通知のテスト", log: store.history.path)
+        }
         Spacer()
         Button("終了") { NSApp.terminate(nil) }
       }

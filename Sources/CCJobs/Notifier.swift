@@ -65,7 +65,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
       if response.actionIdentifier == "rerun" {
         self.onRerun?(job)
       } else if !log.isEmpty {
-        NSWorkspace.shared.open(URL(fileURLWithPath: log))
+        openText(log)
       }
     }
     completionHandler()

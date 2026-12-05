@@ -122,7 +122,7 @@ struct JobRow: View {
         .buttonStyle(.borderless).help("今すぐ実行")
         .disabled(run?.running == true)
       Button {
-        if let log = run?.log { NSWorkspace.shared.open(URL(fileURLWithPath: log)) }
+        if let log = run?.log { openText(log) }
       } label: { Image(systemName: "doc.text") }
         .buttonStyle(.borderless).help("最新のログを開く")
         .disabled(run == nil)
@@ -158,7 +158,7 @@ struct HistoryView: View {
 
   private func open(_ ids: Set<Run.ID>) {
     for id in ids {
-      if let log = store.runs[id]?.log { NSWorkspace.shared.open(URL(fileURLWithPath: log)) }
+      if let log = store.runs[id]?.log { openText(log) }
     }
   }
 }

@@ -10,6 +10,14 @@ struct Registry: Codable, Equatable {
 struct ScheduleSpec: Codable, Equatable, Hashable {
   var cron: String?
   var every: String?
+  var skipDates: String?
+  var catchupWithin: String?
+
+  enum CodingKeys: String, CodingKey {
+    case cron, every
+    case skipDates = "skip_dates"
+    case catchupWithin = "catchup_within"
+  }
 }
 
 struct JobSpec: Codable, Equatable, Hashable, Identifiable {
@@ -78,22 +86,72 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
       out.append("\(command) が実行可能なファイルではない")
     }
     do { _ = try parsedSchedule() } catch { out.append("\(error)") }
+    if let path = skipDatesPath {
+      if schedule.cron?.trimmed.isEmpty != false { out.append("skip_dates は cron と一緒にだけ使える") }
+      do { _ = try SkipDates.load(path) } catch { out.append("\(error)") }
+    }
+    if let w = schedule.catchupWithin?.trimmed, !w.isEmpty, parseDuration(w) == nil {
+      out.append("catchup_within を読めない（例: 12h）")
+    }
     if let t = timeout?.trimmed, !t.isEmpty, parseDuration(t) == nil { out.append("timeout を読めない（例: 10m、1h）") }
     return out
   }
 
-  func nextRun(after last: Date?, since: Date) -> Date? {
+  var skipDatesPath: String? {
+    guard let p = schedule.skipDates?.trimmed, !p.isEmpty else { return nil }
+    return (p as NSString).expandingTildeInPath
+  }
+
+  // A missed slot older than this is dropped instead of caught up; nil catches up however late.
+  var catchupWindow: TimeInterval? { schedule.catchupWithin.flatMap(parseDuration) }
+
+  func nextRun(after last: Date?, since: Date, calendar cal: Calendar = .current) -> Date? {
     switch try? parsedSchedule() {
-    case .cron(let expr): return expr.next(after: last ?? since)
+    case .cron(let expr):
+      let skip = skipDatesPath.flatMap { try? SkipDates.load($0) } ?? []
+      var t = expr.next(after: last ?? since, calendar: cal)
+      while let d = t, skip.contains(SkipDates.key(d, cal)) { t = expr.next(after: d, calendar: cal) }
+      return t
     case .every(let s): return last.map { $0.addingTimeInterval(s) } ?? since
     case nil: return nil
     }
   }
 
   var scheduleText: String {
-    if let cron = schedule.cron?.trimmed, !cron.isEmpty { return describeCron(cron) ?? "cron \(cron)" }
+    if let cron = schedule.cron?.trimmed, !cron.isEmpty {
+      return (describeCron(cron) ?? "cron \(cron)") + (skipDatesPath == nil ? "" : "（除外日あり）")
+    }
     if let every = schedule.every?.trimmed, !every.isEmpty { return "\(every) ごと" }
     return "未設定"
+  }
+}
+
+// Dates a cron job does not run on: one YYYY-MM-DD per line, anything after it a note, # starts a comment.
+enum SkipDates {
+  private static var cache: [String: (modified: Date?, dates: Set<String>)] = [:]
+
+  static func load(_ path: String) throws -> Set<String> {
+    let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    if let c = cache[path], c.modified == modified { return c.dates }
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
+      throw SpecError("skip_dates の \(path) を読めない")
+    }
+    var dates = Set<String>()
+    for (i, raw) in text.split(separator: "\n", omittingEmptySubsequences: false).enumerated() {
+      guard let first = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first?
+        .split(whereSeparator: \.isWhitespace).first else { continue }
+      guard first.range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil else {
+        throw SpecError("skip_dates の \(i + 1) 行目 \(first) は YYYY-MM-DD ではない")
+      }
+      dates.insert(String(first))
+    }
+    cache[path] = (modified, dates)
+    return dates
+  }
+
+  static func key(_ date: Date, _ cal: Calendar) -> String {
+    let c = cal.dateComponents([.year, .month, .day], from: date)
+    return String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
   }
 }
 

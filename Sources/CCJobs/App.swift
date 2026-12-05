@@ -648,6 +648,9 @@ final class EditorState {
   var useCron: Bool
   var cron: String
   var every: String
+  // Hand-edited in jobs.json only; kept so saving from the editor does not drop them.
+  let skipDates: String?
+  let catchupWithin: String?
   var timeout: String
   var enabled: Bool
   var description: String
@@ -660,6 +663,8 @@ final class EditorState {
     useCron = spec?.schedule.every == nil
     cron = spec?.schedule.cron ?? ""
     every = spec?.schedule.every ?? ""
+    skipDates = spec?.schedule.skipDates
+    catchupWithin = spec?.schedule.catchupWithin
     timeout = spec?.timeout ?? ""
     enabled = spec?.enabled ?? true
     description = spec?.description ?? ""
@@ -667,7 +672,9 @@ final class EditorState {
 
   var spec: JobSpec {
     JobSpec(name: name.trimmed, title: title.trimmed.isEmpty ? nil : title.trimmed, command: command.trimmed,
-            schedule: useCron ? ScheduleSpec(cron: cron.trimmed) : ScheduleSpec(every: every.trimmed),
+            schedule: useCron
+              ? ScheduleSpec(cron: cron.trimmed, skipDates: skipDates, catchupWithin: catchupWithin)
+              : ScheduleSpec(every: every.trimmed, skipDates: skipDates, catchupWithin: catchupWithin),
             timeout: timeout.trimmed.isEmpty ? nil : timeout.trimmed, enabled: enabled,
             description: description.trimmed.isEmpty ? nil : description.trimmed)
   }

@@ -88,6 +88,9 @@ final class Store {
   @ObservationIgnored private let launchedAt = Date()
   @ObservationIgnored private var active: [String: ActiveRun] = [:]  // job name -> run
   @ObservationIgnored private var holdUntil = Date.distantPast
+  // When a job last dropped its missed slots (catchup_within). In memory only: after a restart the same slots
+  // are found too late again and dropped again.
+  @ObservationIgnored private var droppedAt: [String: Date] = [:]
   @ObservationIgnored private var registryModified: Date?
   @ObservationIgnored private var timer: Timer?
   @ObservationIgnored private var activity: NSObjectProtocol?
@@ -255,7 +258,8 @@ final class Store {
 
   func nextRun(_ job: String) -> Date? {
     guard let s = spec(job), s.enabled, problems(job).isEmpty else { return nil }
-    return s.nextRun(after: latest(job)?.start, since: launchedAt)
+    let after = [latest(job)?.start, droppedAt[job]].compactMap { $0 }.max()
+    return s.nextRun(after: after, since: launchedAt)
   }
 
   var overall: Overall {
@@ -270,7 +274,16 @@ final class Store {
     let now = Date()
     guard now >= holdUntil else { return }
     for s in jobs where s.enabled && active[s.name] == nil {
-      guard let due = nextRun(s.name), due <= now else { continue }
+      guard var due = nextRun(s.name), due <= now else { continue }
+      if let window = s.catchupWindow {
+        var steps = 0
+        while steps < 100_000, let n = s.nextRun(after: due, since: launchedAt), n <= now { due = n; steps += 1 }
+        if due < now.addingTimeInterval(-window) {
+          droppedAt[s.name] = now
+          notifier.debug("drop \(s.name): missed slots older than catchup_within")
+          continue
+        }
+      }
       // More than one slot behind means the app was not running or the Mac slept through it.
       runNow(s.name, trigger: due < now.addingTimeInterval(-90) ? "catchup" : "schedule")
     }

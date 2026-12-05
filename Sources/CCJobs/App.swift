@@ -105,6 +105,7 @@ final class UIState {
   var selectedJob: String?
   var selectedRun: Run.ID?
   var editor: EditorState?
+  var expandedGroups: Set<String> = []
 }
 
 // MARK: - Shared pieces
@@ -127,7 +128,12 @@ struct RunBadge: View {
     Group {
       switch run?.status {
       case .running: ProgressView().controlSize(.small).tint(Theme.clay)
-      case .ok: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
+      case .ok:
+        if run?.noop == true {
+          Image(systemName: "checkmark.circle").foregroundStyle(Theme.muted)
+        } else {
+          Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
+        }
       case .skipped: Image(systemName: "minus.circle.fill").foregroundStyle(Theme.muted)
       case .failed: Image(systemName: "xmark.circle.fill").foregroundStyle(Theme.fail)
       case nil: Image(systemName: "circle.dashed").foregroundStyle(Theme.muted)
@@ -146,7 +152,7 @@ func formatDuration(_ d: TimeInterval?) -> String {
 func runResultText(_ r: Run) -> String {
   switch r.status {
   case .running: return "実行中"
-  case .ok: return r.summary ?? "成功"
+  case .ok: return r.summary ?? (r.noop ? "何もなし" : "成功")
   case .skipped: return r.summary ?? "スキップ"
   case .failed: return r.reason ?? r.summary ?? "exit \(r.exit.map(String.init) ?? "?")"
   }
@@ -231,8 +237,12 @@ struct MenuJobRow: View {
             Text("設定に問題がある").foregroundStyle(Theme.clay)
           } else if !spec.enabled {
             Text("無効")
-          } else if let run {
+          } else if let run, run.failed || run.running {
             Text("\(relativeText(run.start))・\(runResultText(run))")
+          } else if let acted = store.lastActed(spec.name) {
+            Text("\(relativeText(acted.start))・\(runResultText(acted))")
+          } else if let run {
+            Text("動きなし（確認 \(relativeText(run.start))）")
           } else {
             Text("未実行")
           }
@@ -407,14 +417,18 @@ struct JobDetail: View {
       HStack(spacing: 12) {
         StatCard(label: "スケジュール", value: spec.scheduleText)
         StatCard(label: "次の実行", value: spec.enabled ? nextText(store.nextRun(spec.name)) : "無効")
-        StatCard(label: "前回の結果", value: finished.map { "\($0.failed ? "失敗" : "成功")・\(relativeText($0.start))" } ?? "-",
+        StatCard(label: "最終確認",
+                 value: finished.map { "\(relativeText($0.start))・\($0.failed ? "失敗" : $0.noop ? "何もなし" : "成功")" } ?? "-",
                  color: finished?.failed == true ? Theme.fail : nil)
-        StatCard(label: "タイムアウト", value: spec.timeout ?? "30m")
+        StatCard(label: "最後の動き", value: store.lastActed(spec.name).map { relativeText($0.start) } ?? "まだない",
+                 detail: store.lastActed(spec.name).map(runResultText))
       }
+      .fixedSize(horizontal: false, vertical: true)
 
       HStack(spacing: 6) {
         Image(systemName: "terminal").foregroundStyle(Theme.muted)
         Text(spec.command).font(Theme.mono).foregroundStyle(Theme.muted).textSelection(.enabled)
+        Chip(text: "タイムアウト \(spec.timeout ?? "30m")")
         Button { NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: spec.expandedCommand)]) } label: {
           Image(systemName: "arrow.up.forward.square")
         }
@@ -443,12 +457,14 @@ struct StatCard: View {
   let label: String
   let value: String
   var color: Color?
+  var detail: String?
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
       Text(label).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.muted)
       Text(value).font(Theme.serif(17)).foregroundStyle(color ?? Theme.ink).lineLimit(1).minimumScaleFactor(0.7)
+      if let detail { Text(detail).font(.system(size: 11)).foregroundStyle(Theme.muted).lineLimit(1) }
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     .card(padding: 14)
   }
 }
@@ -468,16 +484,83 @@ struct RunList: View {
       .padding(.horizontal, 6)
       ScrollView {
         LazyVStack(spacing: 1) {
-          ForEach(runs) { r in
-            RunRow(run: r, selected: ui.selectedRun == r.id)
-              .contentShape(Rectangle())
-              .onTapGesture { ui.selectedRun = r.id }
-              .contextMenu { Button("ログをエディタで開く") { openText(r.log) } }
+          ForEach(foldQuietRuns(runs)) { item in
+            switch item {
+            case .run(let r):
+              row(r)
+            case .quiet(let id, let rs):
+              let expanded = ui.expandedGroups.contains(id)
+              QuietGroupRow(runs: rs, expanded: expanded)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                  if expanded { ui.expandedGroups.remove(id) } else { ui.expandedGroups.insert(id) }
+                }
+              if expanded {
+                ForEach(rs) { r in row(r).padding(.leading, 14) }
+              }
+            }
           }
         }
       }
     }
     .card(padding: 10)
+  }
+
+  private func row(_ r: Run) -> some View {
+    RunRow(run: r, selected: ui.selectedRun == r.id)
+      .contentShape(Rectangle())
+      .onTapGesture { ui.selectedRun = r.id }
+      .contextMenu { Button("ログをエディタで開く") { openText(r.log) } }
+  }
+}
+
+enum RunItem: Identifiable {
+  case run(Run)
+  case quiet(id: String, runs: [Run])
+  var id: String {
+    switch self {
+    case .run(let r): return r.id
+    case .quiet(let id, _): return id
+    }
+  }
+}
+
+// Folds each stretch of two or more quiet runs (newest first) into one item. The group is keyed by its oldest
+// run, which stays put as new quiet runs join at the top, so an expanded group stays expanded.
+func foldQuietRuns(_ runs: [Run]) -> [RunItem] {
+  var out: [RunItem] = []
+  var bucket: [Run] = []
+  func flush() {
+    if bucket.count >= 2, let oldest = bucket.last {
+      out.append(.quiet(id: "quiet-\(oldest.id)", runs: bucket))
+    } else {
+      out += bucket.map { .run($0) }
+    }
+    bucket = []
+  }
+  for r in runs {
+    if r.quiet { bucket.append(r) } else { flush(); out.append(.run(r)) }
+  }
+  flush()
+  return out
+}
+
+struct QuietGroupRow: View {
+  let runs: [Run]
+  let expanded: Bool
+  var body: some View {
+    let skipped = runs.filter { $0.status == .skipped }.count
+    let span = [runs.last?.start, runs.first?.start].compactMap { $0 }
+      .map { $0.formatted(.dateTime.month(.twoDigits).day(.twoDigits).hour().minute()) }
+    HStack(spacing: 10) {
+      Image(systemName: expanded ? "chevron.down" : "chevron.right")
+        .font(.system(size: 9, weight: .semibold)).foregroundStyle(Theme.muted).frame(width: 16)
+      Text("何もなし × \(runs.count)").font(.system(size: 12)).foregroundStyle(Theme.muted)
+      if skipped > 0 { Chip(text: "うちスキップ \(skipped)") }
+      Spacer()
+      Text(span.joined(separator: "〜")).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.muted)
+    }
+    .padding(.horizontal, 8).padding(.vertical, 6)
   }
 }
 
@@ -495,6 +578,7 @@ struct RunRow: View {
       Text(run.running ? "" : formatDuration(run.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.muted)
     }
     .padding(.horizontal, 8).padding(.vertical, 6)
+    .opacity(run.quiet && !selected ? 0.7 : 1)
     .background(selected ? Theme.clay.opacity(0.11) : .clear, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
   }
 }

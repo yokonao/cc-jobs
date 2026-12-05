@@ -23,8 +23,12 @@ struct Run: Identifiable {
   var reason: String?
   var summary: String?
   var session: RunSession?
+  // Succeeded without doing anything, as the script said with a noop output line.
+  var noop = false
 
   var running: Bool { status == .running }
+  // Runs that only show the job is alive: nothing done, or skipped. The UI folds them together.
+  var quiet: Bool { noop || status == .skipped }
   var failed: Bool { status == .failed }
   var duration: TimeInterval? { end.map { $0.timeIntervalSince(start) } }
 }
@@ -44,6 +48,7 @@ private struct Record: Codable {
   var summary: String?
   var session_id: String?
   var session_name: String?
+  var noop: Bool?
 }
 
 private final class ActiveRun {
@@ -237,6 +242,11 @@ final class Store {
     runs.values.filter { $0.job == job && ($0.status == .ok || $0.status == .failed) }.max { $0.start < $1.start }
   }
 
+  // Latest run that did something. lastFinished says the job is alive; this says when it last mattered.
+  func lastActed(_ job: String) -> Run? {
+    runs.values.filter { $0.job == job && $0.status == .ok && !$0.noop }.max { $0.start < $1.start }
+  }
+
   func isActive(_ job: String) -> Bool { active[job] != nil }
 
   func nextRun(_ job: String) -> Date? {
@@ -326,6 +336,8 @@ final class Store {
     }
     let output = Self.readOutput(a.outPath)
     rec.summary = output.summary
+    // noop only qualifies a success; a failed run that also said noop is still a failure.
+    if rec.status == "ok", output.noop { rec.noop = true }
     rec.session_id = output.session?.id
     rec.session_name = output.session?.name
 
@@ -343,20 +355,22 @@ final class Store {
   }
 
   // Unknown types and malformed lines are ignored (contract: additive output types).
-  private static func readOutput(_ path: String) -> (summary: String?, session: RunSession?) {
-    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return (nil, nil) }
+  private static func readOutput(_ path: String) -> (summary: String?, session: RunSession?, noop: Bool) {
+    guard let text = try? String(contentsOfFile: path, encoding: .utf8) else { return (nil, nil, false) }
     var summary: String?
     var session: RunSession?
+    var noop = false
     for line in text.split(separator: "\n") {
       guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
       switch obj["type"] as? String {
       case "summary": summary = (obj["text"] as? String) ?? summary
+      case "noop": noop = true
       case "session":
         if let id = obj["id"] as? String { session = RunSession(id: id, name: obj["name"] as? String) }
       default: break
       }
     }
-    return (summary, session)
+    return (summary, session, noop)
   }
 
   func stop(_ job: String, reason: String) {
@@ -419,6 +433,7 @@ final class Store {
       run.reason = r.reason
       run.summary = r.summary
       run.session = r.session_id.map { RunSession(id: $0, name: r.session_name) }
+      run.noop = r.noop ?? false
       runs[r.id] = run
     default:
       break

@@ -78,10 +78,12 @@ Optional structured output: one JSON object per line appended to `$CCJOBS_OUTPUT
 ```json
 {"type": "session", "id": "<claude session id>", "name": "dmarcheck"}
 {"type": "summary", "text": "2 new DMARC failures handed off"}
+{"type": "noop"}
 ```
 
 - `session`: the app links the run to that session in the UI.
 - `summary`: shown in the run list and in failure notifications instead of the log's last line.
+- `noop`: the run succeeded and did nothing, e.g. it checked and found nothing new. The app keeps the run but folds stretches of such runs together, and tells "last checked" apart from "last did something". It only qualifies exit `0`; on any other exit it is ignored. A script that never says `noop` has every successful run shown as having done something.
 
 ## Stopping
 

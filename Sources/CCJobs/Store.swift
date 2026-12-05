@@ -83,7 +83,7 @@ final class Store {
   @ObservationIgnored private var timer: Timer?
   @ObservationIgnored private var activity: NSObjectProtocol?
 
-  // `defaults write com.yokonao.ccjobs-proto root <path>` points the app at another directory, e.g. for trying it out.
+  // `defaults write com.yokonao.cc-jobs root <path>` points the app at another directory, e.g. for trying it out.
   init(root: URL = URL(fileURLWithPath: ((UserDefaults.standard.string(forKey: "root") ?? "~/.ccjobs") as NSString).expandingTildeInPath)) {
     self.root = root
   }

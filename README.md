@@ -26,5 +26,6 @@ Go back with `defaults delete com.yokonao.cc-jobs root`. Clean up the dummy jobs
 ## Notes
 
 - Builds with Command Line Tools alone. They lack the SwiftUIMacros plugin, so the code avoids `@State` and keeps view state in `@Observable` classes.
+- `install-app.sh` also links `~/.local/bin/ccjobs` to the app binary, so handed-off sessions can run `ccjobs report` (see docs/contract.md).
 - The bundle is ad-hoc signed. Notification permission can end up off without a prompt; the menu warns when it is.
 - `scripts/make-icon.swift` draws the icon; `Resources/AppIcon.icns` is built from it.

@@ -12,6 +12,15 @@ struct RunSession: Equatable {
   var handoff = false
 }
 
+// What the session a run handed off to reported back (docs/contract.md), or that it did not in time.
+enum OutcomeStatus: String { case done, attention, missing }
+
+struct Outcome: Equatable {
+  let status: OutcomeStatus
+  let summary: String?
+  let at: Date
+}
+
 struct Run: Identifiable {
   let id: String
   let job: String
@@ -27,16 +36,21 @@ struct Run: Identifiable {
   var session: RunSession?
   // Succeeded without doing anything, as the script said with a noop output line.
   var noop = false
+  var outcome: Outcome?
 
   var running: Bool { status == .running }
   // Runs that only show the job is alive: nothing done, or skipped. The UI folds them together.
   var quiet: Bool { noop || status == .skipped }
   var handedOff: Bool { status == .ok && session?.handoff == true }
+  // Handed off and the session has not said it is done: still waiting, asked for a look, or went silent.
+  var needsLook: Bool { handedOff && outcome?.status != .done }
+  var needsAttention: Bool { handedOff && (outcome?.status == .attention || outcome?.status == .missing) }
   var failed: Bool { status == .failed }
   var duration: TimeInterval? { end.map { $0.timeIntervalSince(start) } }
 }
 
-// history.jsonl is written by the app alone: a start record and an end record per run.
+// history.jsonl is written by the app alone: a start record and an end record per run, and an outcome record
+// when the session a run handed off to reports back.
 private struct Record: Codable {
   var event: String
   var id: String
@@ -69,7 +83,7 @@ private final class ActiveRun {
   }
 }
 
-enum Overall { case ok, running, failed }
+enum Overall { case ok, running, attention, failed }
 
 @Observable
 final class Store {
@@ -105,6 +119,7 @@ final class Store {
   // save does not replace the link with a plain file.
   private var registryTarget: URL { registryFile.resolvingSymlinksInPath() }
   private var historyFile: URL { root.appending(path: "history.jsonl") }
+  private var reportsDir: URL { root.appending(path: "reports") }
   var jobs: [JobSpec] { registry.jobs }
 
   // MARK: Lifecycle
@@ -139,6 +154,7 @@ final class Store {
     }
 
     loadRegistry()
+    try? FileManager.default.createDirectory(at: reportsDir, withIntermediateDirectories: true)
     loadHistory()
     timer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in self?.schedulerTick() }
     schedulerTick()
@@ -150,6 +166,8 @@ final class Store {
       if self?.notificationsAllowed != allowed { self?.notificationsAllowed = allowed }
     }
     stopOverdueRuns()
+    ingestReports()
+    markMissingReports()
     runDueJobs()
     tick += 1
   }
@@ -254,6 +272,21 @@ final class Store {
     runs.values.filter { $0.job == job && $0.status == .ok && !$0.noop }.max { $0.start < $1.start }
   }
 
+  // The hand-off a person should look at: asked for attention, or no report within report_within.
+  func attention(_ job: String) -> Run? {
+    lastActed(job).flatMap { $0.needsAttention ? $0 : nil }
+  }
+
+  // The run a job's badge stands for: a hand-off still waiting on its session stays in view behind later quiet runs.
+  func badgeRun(_ job: String) -> Run? {
+    let run = latest(job)
+    if let run, run.running || run.failed { return run }
+    if let acted = lastActed(job), acted.needsLook { return acted }
+    return run
+  }
+
+  var attentionCount: Int { jobs.filter { $0.enabled && attention($0.name) != nil }.count }
+
   func isActive(_ job: String) -> Bool { active[job] != nil }
 
   func nextRun(_ job: String) -> Date? {
@@ -264,6 +297,7 @@ final class Store {
 
   var overall: Overall {
     if jobs.contains(where: { $0.enabled && lastFinished($0.name)?.failed == true }) { return .failed }
+    if jobs.contains(where: { $0.enabled && attention($0.name) != nil }) { return .attention }
     if !active.isEmpty { return .running }
     return .ok
   }
@@ -415,6 +449,51 @@ final class Store {
     }
   }
 
+  // MARK: Hand-off outcomes
+
+  // `ccjobs report` drops one file per report into reports/; the app turns each into an outcome record.
+  private func ingestReports() {
+    let fm = FileManager.default
+    guard let files = try? fm.contentsOfDirectory(at: reportsDir, includingPropertiesForKeys: nil) else { return }
+    for file in files where file.pathExtension == "json" {
+      let id = file.deletingPathExtension().lastPathComponent
+      // The session may answer before the script that handed off has exited; wait for the run's end.
+      if runs[id]?.running == true { continue }
+      defer { try? fm.removeItem(at: file) }
+      guard let run = runs[id] else {
+        notifier.debug("report for unknown run \(id); dropped")
+        continue
+      }
+      guard let data = try? Data(contentsOf: file),
+            let r = try? JSONDecoder().decode(Report.self, from: data),
+            let status = OutcomeStatus(rawValue: r.status), status != .missing
+      else {
+        notifier.debug("malformed report for \(id); dropped")
+        continue
+      }
+      record(Record(event: "outcome", id: id, job: run.job, at: Date().timeIntervalSince1970, status: status.rawValue,
+                    summary: r.summary))
+      notifier.debug("outcome \(run.job) \(id) \(status.rawValue)")
+      if status == .attention {
+        notifier.post(job: run.job, runID: id, title: "⚠ \(spec(run.job)?.displayTitle ?? run.job) 要確認",
+                      body: r.summary ?? "引き継いだセッションが確認を求めている")
+      }
+    }
+  }
+
+  // Only the latest hand-off of a job is chased: an older one is covered by the newer run's report.
+  private func markMissingReports() {
+    let now = Date()
+    for s in jobs where s.enabled {
+      guard let within = s.reportWindow, let run = lastActed(s.name), run.handedOff, run.outcome == nil,
+            let end = run.end, now.timeIntervalSince(end) > within
+      else { continue }
+      record(Record(event: "outcome", id: run.id, job: s.name, at: now.timeIntervalSince1970, status: "missing"))
+      notifier.post(job: s.name, runID: run.id, title: "⚠ \(s.displayTitle) 報告がない",
+                    body: "引き継いでから \(s.reportWithin ?? "") 経っても、セッションから報告がない")
+    }
+  }
+
   // MARK: Login item
 
   func setLoginItem(_ on: Bool) {
@@ -446,6 +525,10 @@ final class Store {
     switch r.event {
     case "start":
       runs[r.id] = Run(id: r.id, job: r.job, start: at, trigger: r.trigger ?? "schedule", log: r.log ?? "", pid: r.pid)
+    case "outcome":
+      guard var run = runs[r.id], let status = OutcomeStatus(rawValue: r.status ?? "") else { return }
+      run.outcome = Outcome(status: status, summary: r.summary, at: at)
+      runs[r.id] = run
     case "end":
       guard var run = runs[r.id] else { return }
       run.end = at
@@ -492,4 +575,10 @@ final class Store {
     let text = (try? String(contentsOfFile: path, encoding: .utf8)) ?? ""
     return text.split(separator: "\n").last.map(String.init) ?? ""
   }
+}
+
+// A report file written by `ccjobs report`.
+struct Report: Codable {
+  var status: String
+  var summary: String?
 }

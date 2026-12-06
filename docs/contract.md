@@ -41,6 +41,7 @@ The app knows nothing about Claude, prompts or what a job checks. A script knows
 - `schedule.skip_dates` (optional, cron only) is a file of dates the job does not run on: one `YYYY-MM-DD` per line, anything after the date is a note, `#` starts a comment. Slots on those dates are not scheduled, so they leave no run in the history. The app rereads the file when it changes.
 - `schedule.catchup_within` (optional, e.g. `12h`) drops missed slots instead of catching them up when even the latest one is older than this. The job then waits for its next slot, again leaving no run. Without it, missed slots are caught up however late.
 - `timeout` defaults to `30m` and counts awake time only, so a run frozen by sleep keeps its budget after wake.
+- `report_within` (optional, e.g. `6h`) is how long a hand-off may wait for its outcome (below) before the app marks it as unreported and notifies. Without it, the app never chases a hand-off.
 - `name` is the job's identity: history, state dir and notifications key on it. Renaming a job starts it fresh.
 - `title` (optional) is the human-readable name shown in the UI and notifications. Changing it changes nothing else.
 - `path` (top level, optional) sets the jobs' `PATH`. `~` is expanded.
@@ -86,6 +87,24 @@ Optional structured output: one JSON object per line appended to `$CCJOBS_OUTPUT
 - `session`: the app links the run to that session in the UI. With `"handoff": true`, the run's work goes on in that session, so a person may need to look; the app marks the run as handed off and makes it stand out. Without it, the session only took part. If several lines name sessions, the last one wins, except that a hand-off is not overwritten by a later plain mention.
 - `summary`: shown in the run list and in failure notifications instead of the log's last line.
 - `noop`: the run succeeded and did nothing, e.g. it checked and found nothing new. The app keeps the run but folds stretches of such runs together, and tells "last checked" apart from "last did something". It only qualifies exit `0`; on any other exit it is ignored. A script that never says `noop` has every successful run shown as having done something.
+
+## Outcome of a hand-off (session → app)
+
+A run that hands off (`"handoff": true` above) ends before its work does. Whoever picks the work up, typically the Claude session, reports how it ended by running:
+
+```sh
+ccjobs report <run-id> done      "nothing unusual"
+ccjobs report <run-id> attention "3 failed logins from one IP; please look"
+```
+
+- `<run-id>` is the handing-off run's `CCJOBS_RUN_ID`. The script passes it on, e.g. in the prompt or message it sends.
+- `done`: the work is finished and nobody needs to look. The run shows as completed with the summary.
+- `attention`: a person should look. The app notifies and keeps the run in view until a later run of the job takes its place.
+- The summary is optional; it replaces the run's own summary in the UI.
+- A later report for the same run replaces the earlier one. A report for an unknown run fails with exit `65`.
+- Only the job's latest hand-off is chased by `report_within`; an older one without a report is left as it is.
+
+A job that never reports keeps working as before: its hand-offs stay marked as handed off.
 
 ## Stopping
 

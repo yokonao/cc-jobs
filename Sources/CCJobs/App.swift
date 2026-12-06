@@ -85,7 +85,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
   }
 }
 
-@main
 struct CCJobsApp: App {
   @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
 
@@ -116,6 +115,7 @@ struct StatusLabel: View {
     switch store.overall {
     case .ok: Image(systemName: "checkmark.circle")
     case .running: Image(systemName: "arrow.triangle.2.circlepath")
+    case .attention: Image(systemName: "exclamationmark.circle.fill")
     case .failed: Image(systemName: "exclamationmark.octagon.fill")
     }
   }
@@ -129,8 +129,13 @@ struct RunBadge: View {
       switch run?.status {
       case .running: ProgressView().controlSize(.small).tint(Theme.clay)
       case .ok:
-        if run?.handedOff == true {
-          Image(systemName: "arrowshape.turn.up.right.circle.fill").foregroundStyle(Theme.clay)
+        if let run, run.handedOff {
+          switch run.outcome?.status {
+          case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(Theme.ok)
+          case .attention: Image(systemName: "exclamationmark.circle.fill").foregroundStyle(Theme.clay)
+          case .missing: Image(systemName: "questionmark.circle.fill").foregroundStyle(Theme.clay)
+          case nil: Image(systemName: "arrowshape.turn.up.right.circle.fill").foregroundStyle(Theme.clay)
+          }
         } else if run?.noop == true {
           Image(systemName: "checkmark.circle").foregroundStyle(Theme.muted)
         } else {
@@ -154,7 +159,15 @@ func formatDuration(_ d: TimeInterval?) -> String {
 func runResultText(_ r: Run) -> String {
   switch r.status {
   case .running: return "実行中"
-  case .ok: return r.summary ?? (r.handedOff ? "セッションに引き継いだ" : r.noop ? "何もなし" : "成功")
+  case .ok:
+    if r.handedOff, let o = r.outcome {
+      switch o.status {
+      case .done: return o.summary ?? "完了"
+      case .attention: return o.summary ?? "要確認"
+      case .missing: return "セッションから報告がない"
+      }
+    }
+    return r.summary ?? (r.handedOff ? "セッションに引き継いだ" : r.noop ? "何もなし" : "成功")
   case .skipped: return r.summary ?? "スキップ"
   case .failed: return r.reason ?? r.summary ?? "exit \(r.exit.map(String.init) ?? "?")"
   }
@@ -185,16 +198,19 @@ struct MenuContent: View {
 
   var body: some View {
     let failed = store.jobs.filter { $0.enabled && store.lastFinished($0.name)?.failed == true }.count
+    let attention = store.attentionCount
+    let (label, color) = failed > 0 ? ("失敗 \(failed)", Theme.fail) : attention > 0 ? ("要確認 \(attention)", Theme.clay)
+      : ("すべて正常", Theme.ok)
     VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 8) {
         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 22, height: 22)
         Text("ccjobs").font(Theme.serif(18, .medium)).foregroundStyle(Theme.ink)
         Spacer()
-        Text(failed > 0 ? "失敗 \(failed)" : "すべて正常")
+        Text(label)
           .font(.system(size: 11, weight: .semibold))
-          .foregroundStyle(failed > 0 ? Theme.fail : Theme.ok)
+          .foregroundStyle(color)
           .padding(.horizontal, 8).padding(.vertical, 3)
-          .background((failed > 0 ? Theme.fail : Theme.ok).opacity(0.13), in: Capsule())
+          .background(color.opacity(0.13), in: Capsule())
       }
       if !store.notificationsAllowed {
         Banner(text: "通知がオフ。失敗しても知らせられない", action: "設定を開く") {
@@ -230,7 +246,7 @@ struct MenuJobRow: View {
     let run = store.latest(spec.name)
     let _ = store.tick
     HStack(spacing: 10) {
-      RunBadge(run: run)
+      RunBadge(run: store.badgeRun(spec.name))
       VStack(alignment: .leading, spacing: 1) {
         Text(spec.displayTitle).font(.system(size: 13, weight: .medium)).foregroundStyle(spec.enabled ? Theme.ink : Theme.muted)
           .lineLimit(1)
@@ -243,7 +259,7 @@ struct MenuJobRow: View {
             Text("\(relativeText(run.start))・\(runResultText(run))")
           } else if let acted = store.lastActed(spec.name) {
             Text("\(relativeText(acted.start))・\(runResultText(acted))")
-              .foregroundStyle(acted.handedOff ? Theme.clay : Theme.muted)
+              .foregroundStyle(acted.needsLook ? Theme.clay : Theme.muted)
           } else if let run {
             Text("動きなし（確認 \(relativeText(run.start))）")
           } else {
@@ -325,8 +341,9 @@ struct Sidebar: View {
         Image(nsImage: NSApp.applicationIconImage).resizable().frame(width: 30, height: 30)
         VStack(alignment: .leading, spacing: 0) {
           Text("ccjobs").font(Theme.serif(21, .medium)).foregroundStyle(Theme.ink)
-          Text("\(store.jobs.count) ジョブ" + (failed > 0 ? "・失敗 \(failed)" : "・すべて正常"))
-            .font(.system(size: 11)).foregroundStyle(failed > 0 ? Theme.fail : Theme.muted)
+          let attention = store.attentionCount
+          Text("\(store.jobs.count) ジョブ" + (failed > 0 ? "・失敗 \(failed)" : attention > 0 ? "・要確認 \(attention)" : "・すべて正常"))
+            .font(.system(size: 11)).foregroundStyle(failed > 0 ? Theme.fail : attention > 0 ? Theme.clay : Theme.muted)
         }
       }
       .padding(.horizontal, 18).padding(.top, 40).padding(.bottom, 18)
@@ -366,7 +383,7 @@ struct SidebarRow: View {
   var body: some View {
     let hasProblem = !store.problems(spec.name).isEmpty
     HStack(spacing: 10) {
-      RunBadge(run: store.latest(spec.name))
+      RunBadge(run: store.badgeRun(spec.name))
       VStack(alignment: .leading, spacing: 1) {
         Text(spec.displayTitle).font(.system(size: 13, weight: selected ? .semibold : .regular)).foregroundStyle(Theme.ink)
           .lineLimit(1)
@@ -577,7 +594,7 @@ struct RunRow: View {
         .font(.system(size: 12).monospacedDigit()).foregroundStyle(Theme.ink)
       Chip(text: triggerText[run.trigger] ?? run.trigger)
       Text(runResultText(run)).font(.system(size: 12))
-        .foregroundStyle(run.failed ? Theme.fail : run.handedOff ? Theme.clay : Theme.muted).lineLimit(1)
+        .foregroundStyle(run.failed ? Theme.fail : run.needsLook ? Theme.clay : Theme.muted).lineLimit(1)
       Spacer()
       Text(run.running ? "" : formatDuration(run.duration)).font(.system(size: 11).monospacedDigit()).foregroundStyle(Theme.muted)
     }
@@ -624,6 +641,14 @@ struct RunDetail: View {
         .padding(10)
         .background(Theme.clay.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
       }
+      if run.handedOff {
+        HStack(spacing: 8) {
+          Image(systemName: run.outcome == nil ? "hourglass" : "text.bubble").foregroundStyle(Theme.muted)
+          Text(run.outcome.map { "\($0.at.formatted(date: .abbreviated, time: .shortened)) に報告: " + ($0.summary ?? "(要約なし)") }
+            ?? "セッションからの報告を待っている")
+            .font(.system(size: 12)).foregroundStyle(Theme.ink).textSelection(.enabled)
+        }
+      }
       ScrollView {
         Text(text.isEmpty ? "(出力なし)" : text)
           .font(Theme.mono).foregroundStyle(Theme.ink)
@@ -651,6 +676,7 @@ final class EditorState {
   // Hand-edited in jobs.json only; kept so saving from the editor does not drop them.
   let skipDates: String?
   let catchupWithin: String?
+  let reportWithin: String?
   var timeout: String
   var enabled: Bool
   var description: String
@@ -665,6 +691,7 @@ final class EditorState {
     every = spec?.schedule.every ?? ""
     skipDates = spec?.schedule.skipDates
     catchupWithin = spec?.schedule.catchupWithin
+    reportWithin = spec?.reportWithin
     timeout = spec?.timeout ?? ""
     enabled = spec?.enabled ?? true
     description = spec?.description ?? ""
@@ -676,7 +703,7 @@ final class EditorState {
               ? ScheduleSpec(cron: cron.trimmed, skipDates: skipDates, catchupWithin: catchupWithin)
               : ScheduleSpec(every: every.trimmed, skipDates: skipDates, catchupWithin: catchupWithin),
             timeout: timeout.trimmed.isEmpty ? nil : timeout.trimmed, enabled: enabled,
-            description: description.trimmed.isEmpty ? nil : description.trimmed)
+            description: description.trimmed.isEmpty ? nil : description.trimmed, reportWithin: reportWithin)
   }
 }
 

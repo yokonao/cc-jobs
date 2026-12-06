@@ -28,6 +28,13 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
   var timeout: String?
   var enabled: Bool
   var description: String?
+  // How long a hand-off may go without a report from its session before the app says so; nil never chases.
+  var reportWithin: String?
+
+  enum CodingKeys: String, CodingKey {
+    case name, title, command, schedule, timeout, enabled, description
+    case reportWithin = "report_within"
+  }
 
   var id: String { name }
   var displayTitle: String { title?.trimmed.isEmpty == false ? title! : name }
@@ -35,7 +42,7 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
   static let defaultTimeout: TimeInterval = 30 * 60
 
   init(name: String, title: String? = nil, command: String, schedule: ScheduleSpec, timeout: String? = nil,
-       enabled: Bool = true, description: String? = nil) {
+       enabled: Bool = true, description: String? = nil, reportWithin: String? = nil) {
     self.name = name
     self.title = title
     self.command = command
@@ -43,6 +50,7 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
     self.timeout = timeout
     self.enabled = enabled
     self.description = description
+    self.reportWithin = reportWithin
   }
 
   init(from decoder: Decoder) throws {
@@ -54,6 +62,7 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
     timeout = try c.decodeIfPresent(String.self, forKey: .timeout)
     enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     description = try c.decodeIfPresent(String.self, forKey: .description)
+    reportWithin = try c.decodeIfPresent(String.self, forKey: .reportWithin)
   }
 
   enum Schedule {
@@ -93,6 +102,9 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
     if let w = schedule.catchupWithin?.trimmed, !w.isEmpty, parseDuration(w) == nil {
       out.append("catchup_within を読めない（例: 12h）")
     }
+    if let w = reportWithin?.trimmed, !w.isEmpty, parseDuration(w) == nil {
+      out.append("report_within を読めない（例: 6h）")
+    }
     if let t = timeout?.trimmed, !t.isEmpty, parseDuration(t) == nil { out.append("timeout を読めない（例: 10m、1h）") }
     return out
   }
@@ -104,6 +116,8 @@ struct JobSpec: Codable, Equatable, Hashable, Identifiable {
 
   // A missed slot older than this is dropped instead of caught up; nil catches up however late.
   var catchupWindow: TimeInterval? { schedule.catchupWithin.flatMap(parseDuration) }
+
+  var reportWindow: TimeInterval? { reportWithin.flatMap(parseDuration) }
 
   func nextRun(after last: Date?, since: Date, calendar cal: Calendar = .current) -> Date? {
     switch try? parsedSchedule() {

@@ -49,8 +49,12 @@ func watchExit(of pid: pid_t, onExit: @escaping (Int32) -> Void) -> DispatchSour
   let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
   source.setEventHandler(handler: reap)
   source.resume()
-  // The process may have exited before the source was armed.
-  DispatchQueue.main.async(execute: reap)
+  // The exit event can arrive before the process is reapable, and it fires only once, so keep checking.
+  func poll() {
+    reap()
+    if !done { DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: poll) }
+  }
+  DispatchQueue.main.async(execute: poll)
   return source
 }
 

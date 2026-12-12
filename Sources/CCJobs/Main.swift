@@ -38,7 +38,15 @@ enum Main {
     do {
       try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
       let data = try JSONEncoder().encode(Report(status: status.rawValue, summary: summary.isEmpty ? nil : summary))
-      try data.write(to: dir.appending(path: "\(id).json"), options: .atomic)
+      // Not .atomic: its intermediate file lives outside reports/, which a sandbox may forbid; .tmp keeps ingest away.
+      let dest = dir.appending(path: "\(id).json")
+      let tmp = dir.appending(path: "\(id).json.tmp")
+      try data.write(to: tmp)
+      guard rename(tmp.path, dest.path) == 0 else {
+        let err = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        try? FileManager.default.removeItem(at: tmp)
+        throw err
+      }
     } catch {
       FileHandle.standardError.write(Data("ccjobs: could not write the report: \(error)\n".utf8))
       return 74

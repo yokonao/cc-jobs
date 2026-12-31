@@ -145,7 +145,9 @@ enum SkipDates {
   private static var cache: [String: (modified: Date?, dates: Set<String>)] = [:]
 
   static func load(_ path: String) throws -> Set<String> {
-    let modified = (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
+    // attributesOfItem does not follow symlinks, so edits to the target would go unnoticed.
+    let target = (path as NSString).resolvingSymlinksInPath
+    let modified = (try? FileManager.default.attributesOfItem(atPath: target))?[.modificationDate] as? Date
     if let c = cache[path], c.modified == modified { return c.dates }
     guard let text = try? String(contentsOfFile: path, encoding: .utf8) else {
       throw SpecError("skip_dates の \(path) を読めない")
